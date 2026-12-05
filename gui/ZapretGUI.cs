@@ -2663,7 +2663,18 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             for (int i = 0; i < n; i++)
             {
                 int k = i;
-                threads[i] = new Thread(delegate() { err[k] = CurlCheck(curl, CheckTargets[k][1]); });
+                threads[i] = new Thread(delegate()
+                {
+                    string e = CurlCheck(curl, CheckTargets[k][1]);
+                    // YouTube WS (lua wssize_first_retry) resets the first connection on purpose and expects
+                    // the client to reconnect, as browsers do. Retry once on a reset (curl 35/56), not on timeouts.
+                    if (e != null && (e.StartsWith("curl 35") || e.StartsWith("curl 56")))
+                    {
+                        Thread.Sleep(300);
+                        e = CurlCheck(curl, CheckTargets[k][1]);
+                    }
+                    err[k] = e;
+                });
                 threads[i].IsBackground = true;
                 threads[i].Start();
             }
