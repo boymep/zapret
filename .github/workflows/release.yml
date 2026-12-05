@@ -42,7 +42,7 @@ jobs:
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item ZapretGUI.exe, service.bat, LICENSE.txt, README.md, README_GUI.md, unlocker.bat $stage
           Copy-Item general*.bat $stage
-          foreach ($d in 'bin', 'lists', 'utils') { Copy-Item $d (Join-Path $stage $d) -Recurse }
+          foreach ($d in 'bin', 'lua', 'lists', 'utils') { Copy-Item $d (Join-Path $stage $d) -Recurse }
           Get-ChildItem $stage -Recurse -File -Filter '*-user.txt' | Remove-Item -Force
           $zip = "$name.zip"
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
@@ -56,7 +56,7 @@ jobs:
         run: |
           $zip = "zapret-$env:VERSION.zip"
           $body = @(
-            "Zapret core: bol-van/zapret v72.9 (winws), packaged by flowseal/zapret-discord-youtube.",
+            "Zapret core: bol-van/zapret2 (winws2), packaged by flowseal/zapret-discord-youtube.",
             "",
             "SHA256 ($zip):",
             '```',
