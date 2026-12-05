@@ -38,16 +38,6 @@ namespace ZapretGUI
         public static string BinDir { get { return Path.Combine(Root, "bin") + "\\"; } }
         public static string ListsDir { get { return Path.Combine(Root, "lists") + "\\"; } }
 
-        // Game filter modes: 0 off, 1 TCP+UDP, 2 TCP, 3 UDP
-        public static void GameFilterPorts(int mode, out string tcp, out string udp)
-        {
-            const string range = "1024-65535";
-            tcp = "12"; udp = "12";
-            if (mode == 1) { tcp = range; udp = range; }
-            else if (mode == 2) { tcp = range; }
-            else if (mode == 3) { udp = range; }
-        }
-
         public static string DisplayName(string fileName)
         {
             string n = Path.GetFileNameWithoutExtension(fileName);
@@ -90,7 +80,7 @@ namespace ZapretGUI
         }
 
         // Returns the resolved winws arguments for a bat file, or null if not found.
-        public static string ParseBat(string batPath, int gameMode, out string problem)
+        public static string ParseBat(string batPath, out string problem)
         {
             problem = null;
             string[] lines = File.ReadAllLines(batPath, Encoding.UTF8);
@@ -119,14 +109,13 @@ namespace ZapretGUI
             int p = full.IndexOf("winws.exe\"", StringComparison.OrdinalIgnoreCase);
             string args = full.Substring(p + "winws.exe\"".Length).Trim();
 
-            string tcp, udp;
-            GameFilterPorts(gameMode, out tcp, out udp);
             string name = Path.GetFileNameWithoutExtension(batPath);
             args = ReplaceCI(args, "%BIN%", BinDir);
             args = ReplaceCI(args, "%LISTS%", ListsDir);
-            args = ReplaceCI(args, "%GameFilterTCP%", tcp);
-            args = ReplaceCI(args, "%GameFilterUDP%", udp);
-            args = ReplaceCI(args, "%GameFilter%", tcp == udp ? tcp : "12");
+            // Игровой фильтр удалён: переменные из .bat подставляются значением «выключено».
+            args = ReplaceCI(args, "%GameFilterTCP%", "12");
+            args = ReplaceCI(args, "%GameFilterUDP%", "12");
+            args = ReplaceCI(args, "%GameFilter%", "12");
             args = ReplaceCI(args, "%~dp0", Root.TrimEnd('\\') + "\\");
             args = ReplaceCI(args, "%~n0", name);
 
@@ -229,37 +218,6 @@ namespace ZapretGUI
             return ok;
         }
 
-        // Runs amneziawg.exe hidden, logs exit code and (key-free) output. null on success.
-        public static string RunAmnezia(string args, Action<string> log)
-        {
-            int code;
-            string o = RunTool(AmneziaExe, args, out code);
-            StringBuilder sb = new StringBuilder();
-            foreach (string l in o.Split('\n'))
-            {
-                string t = l.Trim();
-                if (t.Length == 0 || Regex.IsMatch(t, @"(?i)key|^[A-Z]\w*\s*=")) continue;
-                sb.Append(t.Length > 200 ? t.Substring(0, 200) : t).Append(' ');
-            }
-            log("amneziawg.exe " + args.Split(' ')[0] + ": код " + code + (sb.Length > 0 ? ", " + sb.ToString().Trim() : ""));
-            return code == 0 ? null : "код " + code;
-        }
-
-        // Removes the zapret-tg tunnel service and the generated config. Caller holds any needed lock.
-        public static bool TgTeardown(Action<string> log)
-        {
-            bool ok = true;
-            if (File.Exists(AmneziaExe) && ServiceState(TgServiceName) != null)
-            {
-                if (RunAmnezia("/uninstalltunnelservice " + TgTunnelName, log) != null) ok = false;
-                for (int i = 0; i < 20 && ServiceState(TgServiceName) != null; i++) Thread.Sleep(250);
-                log("Туннель VPN: отключён.");
-            }
-            try { if (File.Exists(TgConfPath)) File.Delete(TgConfPath); }
-            catch (Exception) { ok = false; }
-            return ok;
-        }
-
         public static bool DeleteTask(Action<string> log)
         {
             try
@@ -273,196 +231,57 @@ namespace ZapretGUI
             catch (Exception ex) { log("Ошибка удаления автозапуска: " + ex.Message); return false; }
         }
 
-        // ---------- YouTube / web Telegram split tunnel through AmneziaWG (name zapret-tg kept from older versions) ----------
+        // ---------- остатки удалённых функций (VPN через WARP, встроенный и внешний прокси Telegram) ----------
 
-        public const string TgTunnelName = "zapret-tg";
-        public const string TgServiceName = "AmneziaWGTunnel$zapret-tg";
-
-        static readonly string[] TgFallbackCidrs =
-        {
-            "91.108.56.0/22", "91.108.4.0/22", "91.108.8.0/22", "91.108.16.0/22", "91.108.12.0/22",
-            "149.154.160.0/20", "91.105.192.0/23", "91.108.20.0/22", "185.76.151.0/24",
-            "2001:b28:f23d::/48", "2001:b28:f23f::/48", "2001:67c:4e8::/48", "2001:b28:f23c::/48", "2a0a:f280::/32"
-        };
-
-        // Fresh list from telegram.org; falls back to the built-in one.
-        public static string[] FetchTgCidrs(out bool fresh)
-        {
-            fresh = false;
-            try
-            {
-                string text = Encoding.UTF8.GetString(Download("https://core.telegram.org/resources/cidr.txt", 4000));
-                List<string> list = new List<string>();
-                foreach (string l in text.Split('\n'))
-                {
-                    string t = l.Trim();
-                    if (Regex.IsMatch(t, @"^[0-9a-fA-F:.]+/\d{1,3}$")) list.Add(t);
-                }
-                if (list.Count >= 5) { fresh = true; return list.ToArray(); }
-            }
-            catch (Exception) { }
-            return TgFallbackCidrs;
-        }
-        // Curated Google front-end ranges (cover youtube.com, googlevideo.com, ytimg.com front ends). Static, no network fetch.
-        public static readonly string[] YtCidrs =
-        {
-            "64.233.160.0/19", "66.102.0.0/20", "66.249.64.0/19", "72.14.192.0/18", "74.125.0.0/16",
-            "108.177.0.0/17", "142.250.0.0/15", "172.217.0.0/16", "172.253.0.0/16", "173.194.0.0/16",
-            "192.178.0.0/15", "209.85.128.0/17", "216.58.192.0/19", "216.239.32.0/19",
-            "2001:4860::/32", "2404:6800::/32", "2607:f8b0::/32", "2800:3f0::/32", "2a00:1450::/32", "2c0f:fb50::/32"
-        };
-
-        public static string AmneziaExe
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "AmneziaWG\\amneziawg.exe"); }
-        }
-
-        public static string TgConfPath
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ZapretGUI\\zapret-tg.conf"); }
-        }
-
-        // Keeps the source config verbatim except: [Peer] AllowedIPs becomes the given CIDRs, DNS lines are dropped.
-        public static bool HasEmbeddedTgConfig()
-        {
-            return System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceInfo("ZapretGUI.warp.conf") != null;
-        }
-
-        public static string ReadEmbeddedTgConfig()
-        {
-            using (Stream st = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("ZapretGUI.warp.conf"))
-            {
-                if (st == null) return null;
-                using (StreamReader r = new StreamReader(st, new UTF8Encoding(false), true))
-                    return r.ReadToEnd();
-            }
-        }
-
-        public static string BuildTgConfig(string source, string[] cidrs)
-        {
-            string[] lines = source.Replace("\r\n", "\n").Split('\n');
-            List<string> res = new List<string>();
-            string section = "";
-            foreach (string line in lines)
-            {
-                string t = line.Trim();
-                if (t.StartsWith("[")) section = t.ToLowerInvariant();
-                if (Regex.IsMatch(t, @"^DNS\s*=", RegexOptions.IgnoreCase)) continue;
-                if (section == "[peer]" && Regex.IsMatch(t, @"^AllowedIPs\s*=", RegexOptions.IgnoreCase))
-                {
-                    res.Add("AllowedIPs = " + string.Join(", ", cidrs));
-                    continue;
-                }
-                res.Add(line);
-            }
-            return string.Join("\r\n", res.ToArray());
-        }
-
-        // Writes the config; the file holds the private key, so it is created with an ACL for SYSTEM and Administrators only.
-        public static void WriteTgConfigSecure(string path, string content)
-        {
-            SecureDataDir();
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
-            if (File.Exists(path)) File.Delete(path);
-            System.Security.AccessControl.FileSecurity fs = new System.Security.AccessControl.FileSecurity();
-            fs.SetAccessRuleProtection(true, false);
-            fs.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
-                System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
-            fs.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                System.Security.AccessControl.FileSystemRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
-            using (FileStream f = new FileStream(path, FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.FullControl,
-                FileShare.None, 4096, FileOptions.None, fs))
-            {
-                byte[] b = new UTF8Encoding(false).GetBytes(content);
-                f.Write(b, 0, b.Length);
-            }
-        }
-
-        // ---------- Telegram through the built-in MTProto proxy (see TgWsProxy) ----------
-
-        public const string TgProxyHost = "127.0.0.1";
-        public const int TgProxyPort = 1443;
-
-        // Folder of the external TgWsProxy.exe used by 1.10.3.6; removed on proxy start and in --cleanup.
-        public static string TgProxyDir { get { return Path.Combine(BinDir, "tg-ws-proxy"); } }
-        public static string TgProxyExe { get { return Path.Combine(TgProxyDir, "TgWsProxy.exe"); } }
-
-        public static bool IsTgSecret(string s)
-        {
-            return s != null && Regex.IsMatch(s, "^[0-9a-f]{32}$");
-        }
-
-        public static string NewTgSecret()
-        {
-            byte[] b = new byte[16];
-            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
-            StringBuilder sb = new StringBuilder();
-            foreach (byte x in b) sb.Append(x.ToString("x2"));
-            return sb.ToString();
-        }
-
-        public static byte[] HexBytes(string hex)
-        {
-            byte[] b = new byte[hex.Length / 2];
-            for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
-            return b;
-        }
-
-        // "dd" prefix = padded intermediate mode, the same link tg-ws-proxy builds.
-        public static string TgProxyLink(string secret)
-        {
-            return "tg://proxy?server=" + TgProxyHost + "&port=" + TgProxyPort + "&secret=dd" + secret;
-        }
-
-        // Kills every process started from the old bin\tg-ws-proxy\TgWsProxy.exe. false if any survived.
-        public static bool KillTgProxy(Action<string> log)
+        // Тихо убирает то, что старые версии могли оставить в системе: службу туннеля AmneziaWG zapret-tg,
+        // конфиги в %ProgramData%\ZapretGUI и внешний tg-ws-proxy. Ошибки только пишет в журнал, не бросает исключений.
+        public static bool RemoveLegacyVpn(Action<string> log)
         {
             bool ok = true;
-            string exe = Path.GetFullPath(TgProxyExe);
-            foreach (Process p in Process.GetProcessesByName("TgWsProxy"))
+            try
             {
-                try
+                const string tunnel = "zapret-tg";
+                if (ServiceState("AmneziaWGTunnel$" + tunnel) != null)
                 {
-                    string path = null;
-                    try { path = p.MainModule.FileName; } catch (Exception) { }
-                    if (path == null || !string.Equals(Path.GetFullPath(path), exe, StringComparison.OrdinalIgnoreCase)) continue;
-                    p.Kill();
-                    p.WaitForExit(3000);
-                    log("Старый tg-ws-proxy остановлен (PID " + p.Id + ").");
+                    string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "AmneziaWG\amneziawg.exe");
+                    int code;
+                    if (File.Exists(exe)) RunTool(exe, "/uninstalltunnelservice " + tunnel, out code);
+                    else { RunTool("sc.exe", "stop AmneziaWGTunnel$" + tunnel, out code); RunTool("sc.exe", "delete AmneziaWGTunnel$" + tunnel, out code); }
+                    for (int i = 0; i < 20 && ServiceState("AmneziaWGTunnel$" + tunnel) != null; i++) Thread.Sleep(250);
+                    if (ServiceState("AmneziaWGTunnel$" + tunnel) != null) ok = false;
+                    log("Старый VPN-туннель " + tunnel + (ok ? " удалён." : " не удалось удалить."));
                 }
-                catch (Exception ex) { ok = false; log("Не удалось завершить старый tg-ws-proxy: " + ex.Message); }
-                finally { p.Dispose(); }
             }
-            return ok;
-        }
-
-        // Leftovers of 1.10.3.6: the external proxy process and its folder. false on error.
-        public static bool CleanupOldTgProxy(Action<string> log)
-        {
-            if (!Directory.Exists(TgProxyDir)) return true;
-            bool ok = KillTgProxy(log);
+            catch (Exception ex) { ok = false; log("Старый VPN-туннель: " + ex.Message); }
             try
             {
-                Directory.Delete(TgProxyDir, true);
-                log("Удалена папка старого tg-ws-proxy: " + TgProxyDir);
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ZapretGUI");
+                foreach (string n in new string[] { "zapret-tg.conf", "warp-account.conf" })
+                    if (File.Exists(Path.Combine(dir, n))) File.Delete(Path.Combine(dir, n));
             }
-            catch (Exception ex) { ok = false; log("Не удалось удалить " + TgProxyDir + ": " + ex.Message); }
-            return ok;
-        }
-
-        public static bool TgProxyPortBusy()
-        {
+            catch (Exception ex) { ok = false; log("Старые конфиги VPN: " + ex.Message); }
             try
             {
-                foreach (System.Net.IPEndPoint ep in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
-                    if (ep.Port == TgProxyPort) return true;
+                string pdir = Path.Combine(BinDir, "tg-ws-proxy");
+                string pexe = Path.GetFullPath(Path.Combine(pdir, "TgWsProxy.exe"));
+                foreach (Process p in Process.GetProcessesByName("TgWsProxy"))
+                {
+                    try
+                    {
+                        string path = null;
+                        try { path = p.MainModule.FileName; } catch (Exception) { }
+                        if (path == null || !string.Equals(Path.GetFullPath(path), pexe, StringComparison.OrdinalIgnoreCase)) continue;
+                        p.Kill();
+                        p.WaitForExit(3000);
+                    }
+                    catch (Exception ex) { ok = false; log("Старый tg-ws-proxy: " + ex.Message); }
+                    finally { p.Dispose(); }
+                }
+                if (Directory.Exists(pdir)) { Directory.Delete(pdir, true); log("Удалена папка старого tg-ws-proxy."); }
             }
-            catch (Exception) { }
-            return false;
+            catch (Exception ex) { ok = false; log("Старый tg-ws-proxy: " + ex.Message); }
+            return ok;
         }
-
         // ---------- misc helpers ----------
 
         public static string LocalVersion()
@@ -1198,79 +1017,6 @@ namespace ZapretGUI
         }
     }
 
-    // ---------- Curve25519 (RFC 7748) for WireGuard keys ----------
-
-    static class Curve25519
-    {
-        static readonly BigInteger P = BigInteger.Pow(2, 255) - 19;
-        static readonly BigInteger A24 = new BigInteger(121665);
-
-        static BigInteger Mod(BigInteger v)
-        {
-            BigInteger r = v % P;
-            return r.Sign < 0 ? r + P : r;
-        }
-
-        static BigInteger FromLE(byte[] b)
-        {
-            byte[] t = new byte[b.Length + 1];
-            Array.Copy(b, t, b.Length);
-            return new BigInteger(t);
-        }
-
-        static byte[] ToLE(BigInteger v)
-        {
-            byte[] r = new byte[32];
-            byte[] t = v.ToByteArray();
-            Array.Copy(t, r, Math.Min(t.Length, 32));
-            return r;
-        }
-
-        // X25519 scalar multiplication (Montgomery ladder). k is clamped here as required by RFC 7748.
-        public static byte[] ScalarMult(byte[] k, byte[] u)
-        {
-            byte[] kk = (byte[])k.Clone();
-            kk[0] &= 248; kk[31] &= 127; kk[31] |= 64;
-            byte[] uu = (byte[])u.Clone();
-            uu[31] &= 127;
-            BigInteger x1 = Mod(FromLE(uu));
-            BigInteger x2 = BigInteger.One, z2 = BigInteger.Zero, x3 = x1, z3 = BigInteger.One;
-            int swap = 0;
-            for (int t = 254; t >= 0; t--)
-            {
-                int kt = (kk[t >> 3] >> (t & 7)) & 1;
-                swap ^= kt;
-                if (swap != 0) { BigInteger tx = x2; x2 = x3; x3 = tx; BigInteger tz = z2; z2 = z3; z3 = tz; }
-                swap = kt;
-                BigInteger A = Mod(x2 + z2);
-                BigInteger AA = Mod(A * A);
-                BigInteger B = Mod(x2 - z2);
-                BigInteger BB = Mod(B * B);
-                BigInteger E = Mod(AA - BB);
-                BigInteger C = Mod(x3 + z3);
-                BigInteger D = Mod(x3 - z3);
-                BigInteger DA = Mod(D * A);
-                BigInteger CB = Mod(C * B);
-                BigInteger s1 = Mod(DA + CB);
-                BigInteger s2 = Mod(DA - CB);
-                x3 = Mod(s1 * s1);
-                z3 = Mod(x1 * Mod(s2 * s2));
-                x2 = Mod(AA * BB);
-                z2 = Mod(E * Mod(AA + A24 * E));
-            }
-            if (swap != 0) { BigInteger tx2 = x2; x2 = x3; x3 = tx2; BigInteger tz2 = z2; z2 = z3; z3 = tz2; }
-            BigInteger res = Mod(x2 * BigInteger.ModPow(z2, P - 2, P));
-            return ToLE(res);
-        }
-
-        public static byte[] PublicKey(byte[] priv)
-        {
-            byte[] basePoint = new byte[32];
-            basePoint[0] = 9;
-            return ScalarMult(priv, basePoint);
-        }
-    }
-
     // ---------- small JSON helpers over JavaScriptSerializer output ----------
 
     static class Json
@@ -1306,92 +1052,6 @@ namespace ZapretGUI
         public static string Str(object o)
         {
             return o as string;
-        }
-    }
-
-    // ---------- Cloudflare WARP account (per user, registered on first use) ----------
-
-    static class Warp
-    {
-        const string RegUrl = "https://api.cloudflareclient.com/v0a2158/reg";
-        const string FallbackEndpoint = "engage.cloudflareclient.com:2408";
-
-        // Non-secret AmneziaWG obfuscation parameters (no keys or addresses here).
-        const string Obfuscation = "MTU = 1280\r\nS1 = 0\r\nS2 = 0\r\nJc = 4\r\nJmin = 40\r\nJmax = 70\r\nH1 = 1\r\nH2 = 2\r\nH3 = 3\r\nH4 = 4\r\nI1 = <b 0xc2000000011419fa4bb3599f336777de79f81ca9a8d80d91eeec000044c635cef024a885dcb66d1420a91a8c427e87d6cf8e08b563932f449412cddf77d3e2594ea1c7a183c238a89e9adb7ffa57c133e55c59bec101634db90afb83f75b19fe703179e26a31902324c73f82d9354e1ed8da39af610afcb27e6590a44341a0828e5a3d2f0e0f7b0945d7bf3402feea0ee6332e19bdf48ffc387a97227aa97b205a485d282cd66d1c384bafd63dc42f822c4df2109db5b5646c458236ddcc01ae1c493482128bc0830c9e1233f0027a0d262f92b49d9d8abd9a9e0341f6e1214761043c021d7aa8c464b9d865f5fbe234e49626e00712031703a3e23ef82975f014ee1e1dc428521dc23ce7c6c13663b19906240b3efe403cf30559d798871557e4e60e86c29ea4504ed4d9bb8b549d0e8acd6c334c39bb8fb42ede68fb2aadf00cfc8bcc12df03602bbd4fe701d64a39f7ced112951a83b1dbbe6cd696dd3f15985c1b9fef72fa8d0319708b633cc4681910843ce753fac596ed9945d8b839aeff8d3bf0449197bd0bb22ab8efd5d63eb4a95db8d3ffc796ed5bcf2f4a136a8a36c7a0c65270d511aebac733e61d414050088a1c3d868fb52bc7e57d3d9fd132d78b740a6ecdc6c24936e92c28672dbe00928d89b891865f885aeb4c4996d50c2bbbb7a99ab5de02ac89b3308e57bcecf13f2da0333d1420e18b66b4c23d625d836b538fc0c221d6bd7f566a31fa292b85be96041d8e0bfe655d5dc1afed23eb8f2b3446561bbee7644325cc98d31cea38b865bdcc507e48c6ebdc7553be7bd6ab963d5a14615c4b81da7081c127c791224853e2d19bafdc0d9f3f3a6de898d14abb0e2bc849917e0a599ed4a541268ad0e60ea4d147dc33d17fa82f22aa505ccb53803a31d10a7ca2fea0b290a52ee92c7bf4aab7cea4e3c07b1989364eed87a3c6ba65188cd349d37ce4eefde9ec43bab4b4dc79e03469c2ad6b902e28e0bbbbf696781ad4edf424ffb35ce0236d373629008f142d04b5e08a124237e03e3149f4cdde92d7fae581a1ac332e26b2c9c1a6bdec5b3a9c7a2a870f7a0c25fc6ce245e029b686e346c6d862ad8df6d9b62474fbc31dbb914711f78074d4441f4e6e9edca3c52315a5c0653856e23f681558d669f4a4e6915bcf42b56ce36cb7dd3983b0b1d6fdf0f8efddb68e7ca0ae9dd4570fe6978fbb524109f6ec957ca61f1767ef74eb803b0f16abd0087cf2d01bc1db1c01d97ac81b3196c934586963fe7cf2d310e0739621e8bd00dc23fded18576d8c8f285d7bb5f43b547af3c76235de8b6f757f817683b2151600b11721219212bf27558edd439e73fce951f61d582320e5f4d6c315c71129b719277fc144bbe8ded25ab6d29b6e189c9bd9b16538faf60cc2aab3c3bb81fc2213657f2dd0ceb9b3b871e1423d8d3e8cc008721ef03b28e0ee7bb66b8f2a2ac01ef88df1f21ed49bf1ce435df31ac34485936172567488812429c269b49ee9e3d99652b51a7a614b7c460bf0d2d64d8349ded7345bedab1ea0a766a8470b1242f38d09f7855a32db39516c2bd4bcc538c52fa3a90c8714d4b006a15d9c7a7d04919a1cab48da7cce0d5de1f9e5f8936cffe469132991c6eb84c5191d1bcf69f70c58d9a7b66846440a9f0eef25ee6ab62715b50ca7bef0bc3013d4b62e1639b5028bdf757454356e9326a4c76dabfb497d451a3a1d2dbd46ec283d255799f72dfe878ae25892e25a2542d3ca9018394d8ca35b53ccd94947a8>";
-
-        public static string AccountPath
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ZapretGUI\\warp-account.conf"); }
-        }
-
-        public static void ResetAccount()
-        {
-            if (File.Exists(AccountPath)) File.Delete(AccountPath);
-        }
-
-        // Source order: embedded (private builds) -> stored account -> register a new one.
-        public static string GetSourceConfig(Action<string> log)
-        {
-            string emb = Core.ReadEmbeddedTgConfig();
-            if (emb != null) return emb;
-            try
-            {
-                if (File.Exists(AccountPath))
-                {
-                    string c = File.ReadAllText(AccountPath, Encoding.UTF8);
-                    if (Regex.IsMatch(c, @"(?im)^PrivateKey\s*=\s*\S") && Regex.IsMatch(c, @"(?im)^PublicKey\s*=\s*\S")) return c;
-                }
-            }
-            catch (Exception ex) { log("WARP: не удалось прочитать сохранённый аккаунт: " + ex.Message); }
-            log("WARP: регистрация нового аккаунта Cloudflare...");
-            string conf = Register();
-            Core.WriteTgConfigSecure(AccountPath, conf);
-            log("WARP: аккаунт зарегистрирован и сохранён.");
-            return conf;
-        }
-
-        static string Register()
-        {
-            byte[] priv = new byte[32];
-            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(priv);
-            priv[0] &= 248; priv[31] &= 127; priv[31] |= 64;
-            string pub = Convert.ToBase64String(Curve25519.PublicKey(priv));
-            string tos = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
-            string body = "{\"key\":\"" + pub + "\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"" + tos +
-                "\",\"model\":\"PC\",\"serial_number\":\"\",\"locale\":\"en_US\"}";
-            Dictionary<string, string> h = new Dictionary<string, string>();
-            h["User-Agent"] = "okhttp/3.12.1";
-            h["CF-Client-Version"] = "a-6.10-2158";
-            h["Content-Type"] = "application/json";
-            string resp = Encoding.UTF8.GetString(Core.HttpCall("POST", RegUrl, 15000, 1024 * 1024, body, h));
-
-            object root = Json.Parse(resp);
-            object cfg = Json.Child(root, "config");
-            object peer = Json.At(Json.Child(cfg, "peers"), 0);
-            string peerKey = Json.Str(Json.Child(peer, "public_key"));
-            string endpoint = Json.Str(Json.Child(Json.Child(peer, "endpoint"), "host"));
-            object addrs = Json.Child(Json.Child(cfg, "interface"), "addresses");
-            string v4 = Json.Str(Json.Child(addrs, "v4"));
-            string v6 = Json.Str(Json.Child(addrs, "v6"));
-
-            if (peerKey == null || !Regex.IsMatch(peerKey, @"^[A-Za-z0-9+/]{43}=$")) throw new Exception("WARP: некорректный ответ сервера (ключ)");
-            if (v4 == null || !Regex.IsMatch(v4, @"^\d{1,3}(\.\d{1,3}){3}$")) throw new Exception("WARP: некорректный ответ сервера (адрес)");
-            if (v6 != null && !Regex.IsMatch(v6, @"^[0-9a-fA-F:]+$")) v6 = null;
-            if (endpoint == null || !Regex.IsMatch(endpoint, @"^[A-Za-z0-9.\-]+:\d{1,5}$")) endpoint = FallbackEndpoint;
-            if (endpoint.EndsWith(":0")) endpoint = endpoint.Substring(0, endpoint.Length - 2) + ":2408";
-
-            StringBuilder sb = new StringBuilder();
-            sb.Append("[Interface]\r\n");
-            sb.Append("PrivateKey = ").Append(Convert.ToBase64String(priv)).Append("\r\n");
-            sb.Append("Address = ").Append(v4).Append("/32");
-            if (v6 != null) sb.Append(", ").Append(v6).Append("/128");
-            sb.Append("\r\n");
-            sb.Append(Obfuscation).Append("\r\n");
-            sb.Append("\r\n[Peer]\r\n");
-            sb.Append("PublicKey = ").Append(peerKey).Append("\r\n");
-            sb.Append("AllowedIPs = 0.0.0.0/0, ::/0\r\n");
-            sb.Append("Endpoint = ").Append(endpoint).Append("\r\n");
-            return sb.ToString();
         }
     }
 
@@ -1630,17 +1290,34 @@ namespace ZapretGUI
         bool trayHintShown;
         bool loading = true;
         bool stopRequested;
-        bool busy;
+
+        // Проверка стратегии при автоподборе: название и аргументы curl. Успех = код выхода curl 0 (любой HTTP-код подходит).
+        static readonly string[][] CheckTargets =
+        {
+            new string[] { "YouTube TLS1.2", "--tlsv1.2 --tls-max 1.2 https://www.youtube.com" },
+            new string[] { "YouTube TLS1.3", "--tlsv1.3 --tls-max 1.3 https://www.youtube.com" },
+            new string[] { "i.ytimg.com", "https://i.ytimg.com" },
+            new string[] { "googlevideo", "https://redirector.googlevideo.com" },
+            new string[] { "Discord", "https://discord.com" },
+        };
+        const string CurlBaseArgs = "-I -s -o NUL --connect-timeout 2 -m 4 ";
+
+        // winws and the auto-selection state are guarded by winwsLock.
+        // selectGen is the cancellation token: Stop() bumps it, a worker with an old generation does nothing more.
+        readonly object winwsLock = new object();
+        bool selecting;
+        int selectGen;
+        string selectText;      // status text while selecting
+        bool selectFailed;      // no strategy passed the check; the best one is running
 
         Process winws;
         List<Strategy> strategies;
-        Strategy current;
-        int gameMode;
+        Strategy current;       // strategy that is (or was last) running
+        string lastGood;        // ini "strategy": the last strategy that passed the check
 
         Button toggleButton;
         Label statusLabel;
-        ComboBox strategyBox;
-        ComboBox gameBox;
+        Label strategyValue;
         CheckBox autostartCheck, autoEnableCheck, trayCheck;
         CheckBox secureDnsCheck;
         ToolTip dnsTip;
@@ -1649,26 +1326,12 @@ namespace ZapretGUI
         TextBox logBox;
         NotifyIcon tray;
         ContextMenuStrip trayMenu;
-        ToolStripMenuItem trayToggleItem, trayStrategyMenu;
+        ToolStripMenuItem trayToggleItem;
         Icon iconOn, iconOff, trayOn, trayOff;
         TabControl tabs;
         TabPage listsPage;
         ListsTab listsTab;
         ServiceTab serviceTab;
-        CheckBox tgCheck;
-        Label tgStatus;
-        ToolStripMenuItem trayTgItem;
-        CheckBox ytCheck;
-        ToolStripMenuItem trayYtItem;
-        volatile bool tgWant, ytWant, tgWebWant;
-        CheckBox tgWebCheck;
-        ToolStripMenuItem trayTgWebItem;
-        bool tgUp;
-        readonly object tgLock = new object();
-        readonly object tgProxyLock = new object();
-        TgWsProxy tgProxy;          // built-in Telegram proxy while it runs
-        volatile bool tgProxyUp;
-        string tgSecret;            // 32 hex chars, ZapretGUI.ini key tgSecret
         TabPage mainPage, servicePage, settingsPage;
         Label statusDot;
         CheckBox updatesCheck;
@@ -1703,7 +1366,8 @@ namespace ZapretGUI
             if (auto || resumeAfter)
                 BeginInvoke(new MethodInvoker(delegate { Start(); }));
             serviceTab.StartupRefresh();
-            TgRefreshAsync();
+            // Остатки удалённых функций (VPN, Telegram-прокси): тихо, в фоне.
+            ThreadPool.QueueUserWorkItem(delegate { try { Core.RemoveLegacyVpn(delegate(string s) { Log(s); }); } catch (Exception) { } });
 #if !PREVIEW
             if (secureDnsCheck.Checked) SecureDnsRun(true, true);
 #endif
@@ -1810,9 +1474,7 @@ namespace ZapretGUI
                     if (Core.ServiceState("zapret") != null)
                         throw new Exception("Установлена служба zapret. Удалите её на вкладке «Сервис» (расширенные настройки) и повторите обновление.");
                     SetUpdateText("Установка...");
-                    UiInvoke(delegate { wasOn = IsRunning; StopBypass(); });
-                    TgDown();
-                    TgProxyStop();
+                    UiInvoke(delegate { wasOn = IsActive; StopBypass(); });
                     Updater.Apply(src, Core.Root, delegate(string s) { Log(s); });
                 }
                 catch (Exception ex) { err = ex.Message; }
@@ -1842,7 +1504,7 @@ namespace ZapretGUI
             SetUpdating(false, "Ошибка обновления");
             Log("Обновление не выполнено: " + err);
             MessageBox.Show(this, "Обновление не выполнено:\n" + err, "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            if (wasOn && !IsRunning) Start();
+            if (wasOn && !IsActive) Start();
         }
 
 #if PREVIEW
@@ -1856,260 +1518,27 @@ namespace ZapretGUI
             set { checkUpdates = value; SaveState(); }
         }
 
-        public void ResetWarp()
-        {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try
-                {
-                    bool had = File.Exists(Warp.AccountPath);
-                    lock (tgLock) { Warp.ResetAccount(); }
-                    Log(had ? "WARP-аккаунт сброшен, новый будет создан при следующем включении VPN." : "Сохранённого WARP-аккаунта нет.");
-                    if (had && tgUp && (ytWant || tgWebWant) && IsRunning) { TgDown(); TgUp(); TgRefresh(); }
-                }
-                catch (Exception ex) { Log("Не удалось сбросить WARP-аккаунт: " + ex.Message); }
-            });
-        }
-
-        // ---------- Telegram through the built-in proxy (TgWsProxy) ----------
-
-        void OnTgCheckChanged(object sender, EventArgs e)
-        {
-            trayTgItem.Checked = tgCheck.Checked;
-            tgWant = tgCheck.Checked;
-            if (loading) return;
-            SaveState();
-            if (tgCheck.Checked) { if (IsRunning) TgProxyStartAsync(); }
-            else TgProxyStopAsync();
-        }
-
-        string TgSecret
-        {
-            get
-            {
-                if (!Core.IsTgSecret(tgSecret)) { tgSecret = Core.NewTgSecret(); SaveState(); }
-                return tgSecret;
-            }
-        }
-
-        void TgProxyStartAsync()
-        {
-            string secret = TgSecret; // UI thread: may save the ini
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try { TgProxyStart(secret); }
-                catch (Exception ex) { Log("Telegram-прокси: " + ex.Message); }
-                UiPost(delegate { UpdateUi(); });
-            });
-        }
-
-        void TgProxyStopAsync()
-        {
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                try { TgProxyStop(); }
-                catch (Exception ex) { Log("Telegram-прокси: " + ex.Message); }
-                UiPost(delegate { UpdateUi(); });
-            });
-        }
-
-        // Any thread. Starts the built-in proxy (TgWsProxy) on 127.0.0.1:1443.
-        void TgProxyStart(string secret)
-        {
-            lock (tgProxyLock)
-            {
-                if (!tgWant || !IsRunning) return; // bypass or the option was switched off while this start was queued
-                if (tgProxy != null) return;       // e.g. strategy restart
-                Core.CleanupOldTgProxy(Log);
-                if (Core.TgProxyPortBusy())
-                {
-                    Log("Telegram-прокси не запущен: порт " + Core.TgProxyPort + " занят другой программой.");
-                    return;
-                }
-                TgWsProxy p = new TgWsProxy(Core.HexBytes(secret), Core.TgProxyPort, Log);
-                try { p.Start(); }
-                catch (Exception ex)
-                {
-                    p.Stop();
-                    Log("Telegram-прокси не запущен: " + ex.Message);
-                    return;
-                }
-                tgProxy = p;
-                tgProxyUp = true;
-                Log("Telegram-прокси запущен: " + Core.TgProxyHost + ":" + Core.TgProxyPort + ".");
-            }
-        }
-
-        // Any thread. Closes the listener and every open connection.
-        void TgProxyStop()
-        {
-            lock (tgProxyLock)
-            {
-                TgWsProxy p = tgProxy;
-                tgProxy = null;
-                tgProxyUp = false;
-                if (p == null) return;
-                p.Stop();
-                Log("Telegram-прокси остановлен.");
-            }
-        }
-
-        void OpenTelegramProxyLink()
-        {
-            try
-            {
-                if (!tgProxyUp) Log("Прокси Telegram сейчас не запущен: он работает, пока включён обход и отмечена опция «Telegram через прокси».");
-                Process.Start(Core.TgProxyLink(TgSecret));
-            }
-            catch (Exception ex) { Log("Не удалось открыть ссылку tg://proxy: " + ex.Message); }
-        }
-
-        // ---------- YouTube / web Telegram split tunnel (AmneziaWG) ----------
-
-        void OnYtCheckChanged(object sender, EventArgs e)
-        {
-            trayYtItem.Checked = ytCheck.Checked;
-            ytWant = ytCheck.Checked;
-            OnVpnSelectionChanged();
-        }
-
-        void OnTgWebCheckChanged(object sender, EventArgs e)
-        {
-            trayTgWebItem.Checked = tgWebCheck.Checked;
-            tgWebWant = tgWebCheck.Checked;
-            OnVpnSelectionChanged();
-        }
-
-        // YouTube or web Telegram toggled: rebuild the tunnel with the new set of ranges, or bring it down.
-        void OnVpnSelectionChanged()
-        {
-            if (loading) return;
-            SaveState();
-            if (ytCheck.Checked || tgWebCheck.Checked) { if (IsRunning) TgRestartAsync(); }
-            else TgDownAsync();
-        }
-
-        void TgRestartAsync()
-        {
-            ThreadPool.QueueUserWorkItem(delegate { try { TgDown(); TgUp(); } catch (Exception ex) { Log("Туннель VPN: " + ex.Message); } TgRefresh(); });
-        }
-
-        void TgUpAsync()
-        {
-            ThreadPool.QueueUserWorkItem(delegate { try { TgUp(); } catch (Exception ex) { Log("Туннель VPN: " + ex.Message); } TgRefresh(); });
-        }
-
-        void TgDownAsync()
-        {
-            ThreadPool.QueueUserWorkItem(delegate { try { TgDown(); } catch (Exception ex) { Log("Туннель VPN: " + ex.Message); } TgRefresh(); });
-        }
-
-        void TgRefreshAsync()
-        {
-            ThreadPool.QueueUserWorkItem(delegate { TgRefresh(); });
-        }
-
-        // Updates the status line (any thread).
-        void TgRefresh()
-        {
-            bool installed = File.Exists(Core.AmneziaExe);
-            string st = installed ? Core.ServiceState(Core.TgServiceName) : null;
-            bool up = st == "RUNNING";
-            TgShow(installed, up);
-        }
-
-        void TgShow(bool installed, bool up)
-        {
-            UiPost(delegate
-            {
-                tgUp = up;
-                if (!installed) { tgStatus.Text = "VPN: AmneziaWG не установлен"; tgStatus.ForeColor = Color.Firebrick; }
-                else if (up) { tgStatus.Text = "VPN: " + VpnServicesText() + " — подключён"; tgStatus.ForeColor = Color.FromArgb(30, 130, 50); }
-                else { tgStatus.Text = "VPN: отключён"; tgStatus.ForeColor = Color.DimGray; }
-                UpdateUi();
-            });
-        }
-
-        string VpnServicesText()
-        {
-            string s = ytCheck.Checked ? "YouTube" : "";
-            if (tgWebCheck.Checked) s += (s.Length > 0 ? ", " : "") + "Telegram (веб)";
-            return s.Length > 0 ? s : "нет сервисов";
-        }
-
-        // Runs amneziawg.exe hidden, logs exit code and (key-free) output.
-        string RunAmnezia(string args)
-        {
-            return Core.RunAmnezia(args, Log);
-        }
-
-        // Brings up the zapret-tg tunnel with the ranges of the selected services (YouTube/Google, Telegram for the web version).
-        void TgUp()
-        {
-            lock (tgLock)
-            {
-                if (!ytWant && !tgWebWant) return;
-                if (!File.Exists(Core.AmneziaExe)) { Log("AmneziaWG не найден: " + Core.AmneziaExe); return; }
-                string st = Core.ServiceState(Core.TgServiceName);
-                if (st == "RUNNING") return; // e.g. strategy restart: do not bounce the tunnel
-                string src;
-                try { src = Warp.GetSourceConfig(delegate(string m) { Log(m); }); }
-                catch (Exception ex) { Log("WARP: не удалось получить конфиг: " + ex.Message); return; }
-
-                int code;
-                string all = Core.RunTool("sc.exe", "query type= service", out code);
-                foreach (Match m in Regex.Matches(all, @"(WireGuardTunnel|AmneziaWGTunnel)\$([^\s]+)"))
-                    if (m.Value != Core.TgServiceName)
-                        Log("Предупреждение: запущен другой VPN-туннель (" + m.Value + "). Возможен конфликт маршрутов.");
-
-                List<string> cidrList = new List<string>();
-                if (tgWebWant)
-                {
-                    bool fresh;
-                    string[] tgc = Core.FetchTgCidrs(out fresh);
-                    Log("Подсети Telegram: " + tgc.Length + (fresh ? " (telegram.org)" : " (встроенный список)"));
-                    cidrList.AddRange(tgc);
-                }
-                if (ytWant)
-                {
-                    Log("Подсети YouTube/Google: " + Core.YtCidrs.Length + " (встроенный список)");
-                    foreach (string c in Core.YtCidrs) if (!cidrList.Contains(c)) cidrList.Add(c);
-                }
-                if (cidrList.Count == 0) return;
-                string conf = Core.BuildTgConfig(src, cidrList.ToArray());
-                if (st != null) RunAmnezia("/uninstalltunnelservice " + Core.TgTunnelName);
-                Core.WriteTgConfigSecure(Core.TgConfPath, conf);
-                RunAmnezia("/installtunnelservice \"" + Core.TgConfPath + "\"");
-                for (int i = 0; i < 20; i++)
-                {
-                    if (Core.ServiceState(Core.TgServiceName) == "RUNNING") { Log("Туннель VPN: подключён."); return; }
-                    Thread.Sleep(500);
-                }
-                Log("Туннель VPN не запустился. Проверьте конфиг.");
-            }
-        }
-
-        void TgDown()
-        {
-            lock (tgLock)
-            {
-                Core.TgTeardown(Log);
-            }
-        }
-
         // ---------- API for the Lists / Service tabs ----------
 
+        // Re-runs the auto-selection starting from the current strategy (fast path when it still passes).
         public void RestartIfRunning()
         {
-            if (!IsRunning) return;
+            if (!IsActive) return;
             Log("Перезапуск обхода...");
+            Strategy from = current;
             Stop(true);
-            Start();
+            BeginSelect(from);
         }
 
         public void StopBypass()
         {
-            if (IsRunning) Stop(false);
+            if (IsActive) Stop(false);
+        }
+
+        // Bypass is on or a strategy is being selected.
+        public bool IsActive
+        {
+            get { return IsRunning || selecting; }
         }
 
         public void Balloon(string text)
@@ -2143,7 +1572,7 @@ namespace ZapretGUI
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(660, Math.Min(1020, Screen.PrimaryScreen.WorkingArea.Height - 60));
+            ClientSize = new Size(660, Math.Min(780, Screen.PrimaryScreen.WorkingArea.Height - 60));
             MinimumSize = new Size(600, 640);
             Padding = new Padding(8);
 
@@ -2369,16 +1798,26 @@ ur.Margin = new Padding(0);            TableLayoutPanel top = NewStack();       
 
             // 2. bypass
             SectionHeader(t, "Обход", SectionGap - Gap);
-            strategyBox = new ComboBox();
-            strategyBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            strategyBox.SelectedIndexChanged += OnStrategyChanged;
-            gameBox = new ComboBox();
-            gameBox.DropDownStyle = ComboBoxStyle.DropDownList;
-            gameBox.Items.AddRange(new object[] { "Выкл", "TCP+UDP", "TCP", "UDP" });
-            gameBox.SelectedIndex = 0;
-            gameBox.SelectedIndexChanged += OnGameChanged;
-            ValueCard(t, "Стратегия", strategyBox, "Если сайты не открываются, попробуйте другую стратегию.");
-            ValueCard(t, "Игровой фильтр", gameBox, "Открывает игровые порты для обхода в играх. Обычно выключен.");
+            // one line "Стратегия: ALT11", hint below
+            TableLayoutPanel scard = NewCard(t);
+            scard.Padding = new Padding(CardPad - TextInset, CardPad, CardPad, CardPad);
+            FlowLayoutPanel srow = new FlowLayoutPanel();
+            srow.AutoSize = true;
+            srow.WrapContents = false;
+            srow.Anchor = AnchorStyles.Left;
+            srow.Margin = new Padding(0, 0, 0, LineGap);
+            Label stitle = new Label();
+            stitle.Text = "Стратегия:";
+            stitle.AutoSize = true;
+            stitle.Font = new Font("Segoe UI Semibold", 9f);
+            stitle.Margin = new Padding(0);
+            strategyValue = new Label();
+            strategyValue.AutoSize = true;
+            strategyValue.Margin = new Padding(0);
+            srow.Controls.Add(stitle);
+            srow.Controls.Add(strategyValue);
+            CardRow(scard, srow);
+            CardRow(scard, Hint("Подбирается сама при включении обхода: сначала последняя рабочая, затем остальные, пока YouTube и Discord не откроются.", 0));
 
             // 4. services
             SectionHeader(t, "Доступ к сервисам", SectionGap - Gap);
@@ -2387,34 +1826,7 @@ ur.Margin = new Padding(0);            TableLayoutPanel top = NewStack();       
             dnsTip = new ToolTip();
             dnsTip.AutoPopDelay = 30000;
             dnsTip.SetToolTip(secureDnsCheck, "Провайдер может подменять DNS-ответы (например, для youtube.com). Включает DNS через HTTPS 1.1.1.1 для всей Windows. При выключении прежние настройки DNS восстанавливаются.");
-            tgCheck = NewCheck("Telegram через прокси");
-            tgCheck.CheckedChanged += OnTgCheckChanged;
-            tgWebCheck = NewCheck("Веб-версия Telegram через VPN");
-            tgWebCheck.CheckedChanged += OnTgWebCheckChanged;
-            ytCheck = NewCheck("YouTube через VPN");
-            ytCheck.CheckedChanged += OnYtCheckChanged;
             CheckCard(t, secureDnsCheck, "Если YouTube не открывается с ошибкой DNS. Windows переключается на DNS через HTTPS (Cloudflare).");
-            TableLayoutPanel tgCard = CheckCard(t, tgCheck, "Трафик Telegram идёт через встроенный прокси: по WebSocket к серверам Telegram. Чтобы добавить прокси в Telegram, нажмите «Подключить Telegram».");
-            Button tgLink = new Button();
-            tgLink.AutoSize = true;
-            tgLink.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            tgLink.Text = "Подключить Telegram";
-            tgLink.Padding = new Padding(6, 0, 6, 0);
-            tgLink.Margin = new Padding(CheckIndent, LineGap + 2, 0, 0);
-            tgLink.Anchor = AnchorStyles.Left;
-            tgLink.Click += delegate { OpenTelegramProxyLink(); };
-            CardRow(tgCard, tgLink);
-            CheckCard(t, tgWebCheck, "Для web.telegram.org в браузере. Адреса Telegram идут через WARP. Нужен AmneziaWG.");
-            CheckCard(t, ytCheck, "Если zapret не справляется с YouTube. Скорость ограничена WARP.");
-            tgStatus = new Label();
-            tgStatus.AutoSize = true;
-            tgStatus.ForeColor = Color.DimGray;
-            tgStatus.Text = "Туннель: ...";
-            tgStatus.Margin = new Padding(0);
-            tgStatus.Anchor = AnchorStyles.Left;
-            TableLayoutPanel tcard = NewCard(t);
-            tcard.Padding = new Padding(CardPad - TextInset, CardPad, CardPad, CardPad);
-            CardRow(tcard, tgStatus);
 
             // 4. log (stays visible), then the toggle button and the centered status line
             Panel head = new Panel();
@@ -2528,14 +1940,6 @@ ur.Margin = new Padding(0);            TableLayoutPanel top = NewStack();       
             CheckCard(t, trayCheck, "Кнопка закрытия окна прячет программу в область уведомлений, обход продолжает работать.");
 
 SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard(t, updatesCheck, "При запуске программа тихо проверит наличие новой версии и покажет уведомление.");
-            SectionHeader(t, "VPN", SectionGap - Gap);
-            Button reset = new Button();
-            reset.Text = "Сбросить WARP-аккаунт";
-            reset.AutoSize = true;
-            reset.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            reset.Padding = new Padding(6, 0, 6, 0);
-            reset.Click += delegate { ResetWarp(); };
-            ValueCard(t, "Аккаунт Cloudflare WARP", reset, "У каждого пользователя свой аккаунт, он создаётся автоматически при первом включении VPN. Если туннель перестал работать, сбросьте аккаунт.");
         }
 
         CheckBox NewCheck(string text)
@@ -2560,27 +1964,10 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             show.Click += delegate { ShowWindow(); };
             trayToggleItem = new ToolStripMenuItem("Включить обход");
             trayToggleItem.Click += delegate { Toggle(); };
-            trayStrategyMenu = new ToolStripMenuItem("Стратегия");
             ToolStripMenuItem exit = new ToolStripMenuItem("Выход");
             exit.Click += delegate { ExitApp(); };
             trayMenu.Items.Add(show);
             trayMenu.Items.Add(trayToggleItem);
-            trayMenu.Items.Add(trayStrategyMenu);
-            trayTgItem = new ToolStripMenuItem("Telegram через прокси");
-            trayTgItem.CheckOnClick = true;
-            trayTgItem.Click += delegate { tgCheck.Checked = trayTgItem.Checked; };
-            trayMenu.Items.Add(trayTgItem);
-            ToolStripMenuItem trayTgLink = new ToolStripMenuItem("Подключить Telegram");
-            trayTgLink.Click += delegate { OpenTelegramProxyLink(); };
-            trayMenu.Items.Add(trayTgLink);
-            trayTgWebItem = new ToolStripMenuItem("Веб-версия Telegram через VPN");
-            trayTgWebItem.CheckOnClick = true;
-            trayTgWebItem.Click += delegate { tgWebCheck.Checked = trayTgWebItem.Checked; };
-            trayMenu.Items.Add(trayTgWebItem);
-            trayYtItem = new ToolStripMenuItem("YouTube через VPN");
-            trayYtItem.CheckOnClick = true;
-            trayYtItem.Click += delegate { ytCheck.Checked = trayYtItem.Checked; };
-            trayMenu.Items.Add(trayYtItem);
             trayDnsItem = new ToolStripMenuItem("Защищённый DNS (DoH)");
             trayDnsItem.CheckOnClick = true;
             trayDnsItem.Click += delegate { secureDnsCheck.Checked = trayDnsItem.Checked; SecureDnsRun(trayDnsItem.Checked, false); };
@@ -2664,8 +2051,6 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         {
             SaveState();
             try { Stop(false); } catch (Exception) { }
-            try { TgDown(); } catch (Exception) { }
-            try { TgProxyStop(); } catch (Exception) { }
             try { showEvent.Set(); } catch (Exception) { }
             tray.Visible = false;
             tray.Dispose();
@@ -2729,31 +2114,14 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         {
             Dictionary<string, string> ini = Core.LoadIni();
             strategies = Core.LoadStrategies();
-            strategyBox.Items.Clear();
-            foreach (Strategy s in strategies) strategyBox.Items.Add(s);
             string saved;
             ini.TryGetValue("strategy", out saved);
-            int sel = 0;
-            for (int i = 0; i < strategies.Count; i++)
-                if (string.Equals(strategies[i].FileName, saved, StringComparison.OrdinalIgnoreCase)) sel = i;
-            if (strategies.Count > 0) strategyBox.SelectedIndex = sel;
-            current = strategies.Count > 0 ? strategies[sel] : null;
-
-            string gm;
-            int g = 0;
-            if (ini.TryGetValue("gamefilter", out gm)) int.TryParse(gm, out g);
-            if (g < 0 || g > 3) g = 0;
-            gameMode = g;
-            gameBox.SelectedIndex = g;
+            lastGood = string.IsNullOrEmpty(saved) ? null : saved;
+            current = FindStrategy(lastGood);
+            if (current == null && strategies.Count > 0) current = strategies[0];
 
             autoEnableCheck.Checked = GetBool(ini, "autoenable", false);
             trayCheck.Checked = GetBool(ini, "closeToTray", true);
-            tgCheck.Checked = GetBool(ini, "tgEnabled", false);
-            string sec;
-            if (ini.TryGetValue("tgSecret", out sec) && Core.IsTgSecret(sec)) tgSecret = sec;
-            ytCheck.Checked = GetBool(ini, "ytEnabled", false);
-            // Before 1.10.3.6 "tgEnabled" meant Telegram via WARP: keep the browser version working for those users.
-            tgWebCheck.Checked = ini.ContainsKey("tgWebEnabled") ? GetBool(ini, "tgWebEnabled", false) : GetBool(ini, "tgEnabled", false);
             secureDnsCheck.Checked = GetBool(ini, "secureDns", false);
             trayDnsItem.Checked = secureDnsCheck.Checked;
             checkUpdates = GetBool(ini, "check_updates", true); // default on; replaces the old utils\check_updates.enabled flag
@@ -2764,12 +2132,8 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 if (File.Exists(oldFlag)) File.Delete(oldFlag);
             }
             catch (Exception) { }
-            trayTgItem.Checked = tgCheck.Checked;
-            trayYtItem.Checked = ytCheck.Checked;
-            trayTgWebItem.Checked = tgWebCheck.Checked;
             autostartCheck.Checked = QueryTask();
 
-            RebuildTrayStrategies();
             if (strategies.Count == 0) Log("Нет файлов general*.bat в " + Core.Root);
         }
 
@@ -2781,14 +2145,10 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 Dictionary<string, string> d = Core.LoadIni();
                 d.Remove("advanced");
                 d["check_updates"] = checkUpdates ? "1" : "0";
-                d["strategy"] = current != null ? current.FileName : "";
-                d["gamefilter"] = gameMode.ToString();
+                d["strategy"] = lastGood ?? "";
                 d["autoenable"] = autoEnableCheck.Checked ? "1" : "0";
                 d["closeToTray"] = trayCheck.Checked ? "1" : "0";
-                d["tgEnabled"] = tgCheck.Checked ? "1" : "0";
-                if (Core.IsTgSecret(tgSecret)) d["tgSecret"] = tgSecret;
-                d["ytEnabled"] = ytCheck.Checked ? "1" : "0";
-                d["tgWebEnabled"] = tgWebCheck.Checked ? "1" : "0";
+                d.Remove("gamefilter"); d.Remove("tgEnabled"); d.Remove("tgSecret"); d.Remove("ytEnabled"); d.Remove("tgWebEnabled");
                 d["secureDns"] = secureDnsCheck.Checked ? "1" : "0";
                 d["wasRunning"] = IsRunning ? "1" : "0";
                 Core.SaveIni(d);
@@ -2800,7 +2160,8 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         {
             get
             {
-                try { return winws != null && !winws.HasExited; }
+                Process p = winws;
+                try { return p != null && !p.HasExited; }
                 catch (Exception) { return false; }
             }
         }
@@ -2808,79 +2169,37 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         void UpdateUi()
         {
             bool on = IsRunning;
-            toggleButton.Text = on ? "ВЫКЛЮЧИТЬ" : "ВКЛЮЧИТЬ";
-            toggleButton.BackColor = on ? Color.FromArgb(198, 40, 40) : Color.FromArgb(46, 125, 50);
-            statusLabel.Text = on ? "Обход включён — стратегия " + (current != null ? current.Display : "") + (tgUp ? " + VPN" : "") + (tgProxyUp ? " + TG-прокси" : "") : "Обход выключен";
-            statusDot.ForeColor = on ? Color.FromArgb(46, 160, 70) : Color.FromArgb(150, 150, 150);
+            bool sel = selecting;
+            bool active = on || sel;
+            toggleButton.Text = sel ? "ОТМЕНИТЬ" : (on ? "ВЫКЛЮЧИТЬ" : "ВКЛЮЧИТЬ");
+            toggleButton.BackColor = active ? Color.FromArgb(198, 40, 40) : Color.FromArgb(46, 125, 50);
+            string name = current != null ? current.Display : "";
+            string status;
+            if (sel) status = selectText ?? "Подбор стратегии…";
+            else if (on) status = "Обход включён — стратегия " + name + (selectFailed ? " (ни одна стратегия не прошла проверку)" : "");
+            else status = "Обход выключен";
+            statusLabel.Text = status;
+            statusDot.ForeColor = sel ? Color.FromArgb(205, 140, 0) : (on ? Color.FromArgb(46, 160, 70) : Color.FromArgb(150, 150, 150));
+            strategyValue.Text = sel ? "подбирается…" : (current != null ? current.Display : "нет стратегий");
             Icon ic = on ? iconOn : iconOff;
             Icon = ic;
             tray.Icon = on ? trayOn : trayOff;
-            tray.Text = on ? "Обход: включён" : "Обход: выключен";
-            trayToggleItem.Text = on ? "Выключить обход" : "Включить обход";
-            toggleButton.Enabled = !busy;
-            foreach (ToolStripMenuItem mi in trayStrategyMenu.DropDownItems)
-                mi.Checked = (mi.Tag == current);
+            string tip = sel ? status : (on ? "Обход: включён" + (selectFailed ? " (проверка не пройдена)" : "") : "Обход: выключен");
+            if (tip.Length > 63) tip = tip.Substring(0, 63); // NotifyIcon.Text limit
+            tray.Text = tip;
+            trayToggleItem.Text = sel ? "Отменить подбор стратегии" : (on ? "Выключить обход" : "Включить обход");
+            toggleButton.Enabled = true;
         }
 
-        void RebuildTrayStrategies()
+        Strategy FindStrategy(string fileName)
         {
-            trayStrategyMenu.DropDownItems.Clear();
+            if (string.IsNullOrEmpty(fileName) || strategies == null) return null;
             foreach (Strategy s in strategies)
-            {
-                ToolStripMenuItem mi = new ToolStripMenuItem(s.Display);
-                mi.Tag = s;
-                mi.CheckOnClick = false;
-                mi.Click += delegate(object sender, EventArgs e)
-                {
-                    SelectStrategy((Strategy)((ToolStripMenuItem)sender).Tag);
-                };
-                trayStrategyMenu.DropDownItems.Add(mi);
-            }
+                if (string.Equals(s.FileName, fileName, StringComparison.OrdinalIgnoreCase)) return s;
+            return null;
         }
 
         // ---------- events ----------
-
-        void OnStrategyChanged(object sender, EventArgs e)
-        {
-            if (loading) return;
-            Strategy s = strategyBox.SelectedItem as Strategy;
-            if (s == null || s == current) return;
-            ApplyStrategy(s);
-        }
-
-        void SelectStrategy(Strategy s)
-        {
-            if (s == current) return;
-            int i = strategies.IndexOf(s);
-            if (i >= 0) strategyBox.SelectedIndex = i; // triggers OnStrategyChanged
-        }
-
-        void ApplyStrategy(Strategy s)
-        {
-            bool wasOn = IsRunning;
-            current = s;
-            SaveState();
-            if (wasOn)
-            {
-                Log("Стратегия: " + s.Display);
-                Stop(true);
-                Start();
-            }
-            UpdateUi();
-        }
-
-        void OnGameChanged(object sender, EventArgs e)
-        {
-            if (loading) return;
-            gameMode = gameBox.SelectedIndex;
-            SaveState();
-            if (IsRunning)
-            {
-                Log("Игровой фильтр: " + gameBox.SelectedItem);
-                Stop(true);
-                Start();
-            }
-        }
 
         void OnAutostartClick(object sender, EventArgs e)
         {
@@ -2889,10 +2208,10 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             if (!ok) autostartCheck.Checked = QueryTask();
         }
 
+        // Enabled: stop (or cancel the selection). Disabled: start the auto-selection.
         void Toggle()
         {
-            if (busy) return;
-            if (IsRunning) Stop(false); else Start();
+            if (IsActive) Stop(false); else Start();
         }
 
         // ---------- log ----------
@@ -2950,10 +2269,18 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             Core.KillWinws(Log);
         }
 
+        // Every "enable bypass" entry point ends up here.
         void Start()
         {
-            if (IsRunning) return;
-            if (current == null)
+            BeginSelect(FindStrategy(lastGood));
+        }
+
+        // Starts the auto-selection on a worker thread: 'first' (or the first strategy) is tried first,
+        // then all others in list order. A second call while selecting or running is ignored.
+        void BeginSelect(Strategy first)
+        {
+            if (exiting || selecting || IsRunning) return;
+            if (strategies.Count == 0)
             {
                 MessageBox.Show(this, "Нет стратегий (general*.bat).", "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -2965,70 +2292,253 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 MessageBox.Show(this, "Файл bin\\winws.exe не найден.\nЗапускайте программу из папки zapret.", "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
-            busy = true;
+            List<Strategy> order = new List<Strategy>();
+            if (first != null && strategies.Contains(first)) order.Add(first);
+            foreach (Strategy s in strategies) if (!order.Contains(s)) order.Add(s);
+
+            int gen;
+            lock (winwsLock)
+            {
+                gen = ++selectGen;
+                selecting = true;
+                selectFailed = false;
+                stopRequested = false;
+            }
+            selectText = "Подбор стратегии…";
+            Log("Подбор стратегии: сначала " + order[0].Display + ".");
+            UpdateUi();
+            ThreadPool.QueueUserWorkItem(delegate { SelectWorker(gen, order, exe); });
+        }
+
+        bool SelectAlive(int gen)
+        {
+            lock (winwsLock) { return !exiting && gen == selectGen; }
+        }
+
+        // Worker thread. Touches winws only under winwsLock and only while its generation is current.
+        void SelectWorker(int gen, List<Strategy> order, string exe)
+        {
             try
             {
-                string problem;
-                string args = Core.ParseBat(Path.Combine(Core.Root, current.FileName), gameMode, out problem);
-                if (args == null || problem != null)
-                {
-                    Log("Ошибка разбора " + current.FileName + ": " + problem);
-                    if (args == null) return;
-                }
                 PrepareEnvironment();
-                KillOthers();
+                lock (winwsLock)
+                {
+                    if (exiting || gen != selectGen) return;
+                    KillOthers();
+                }
+                string curl = Path.Combine(Environment.GetEnvironmentVariable("SystemRoot") ?? "C:\\Windows", "System32\\curl.exe");
+                bool canCheck = File.Exists(curl);
+                if (!canCheck) Log("curl.exe не найден (" + curl + "): проверка стратегий пропущена.");
 
-                ProcessStartInfo psi = new ProcessStartInfo(exe, args);
-                psi.WorkingDirectory = Core.BinDir;
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
+                Strategy best = null;
+                int bestScore = -1;
+                for (int i = 0; i < order.Count; i++)
+                {
+                    if (!SelectAlive(gen)) return;
+                    Strategy s = order[i];
+                    string text = "Подбор стратегии… (" + (i + 1) + "/" + order.Count + ": " + s.Display + ")";
+                    UiPost(delegate { if (selecting && gen == selectGen) { selectText = text; UpdateUi(); } });
 
-                Process p = new Process();
-                p.StartInfo = psi;
-                p.EnableRaisingEvents = true;
-                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log(e.Data); };
-                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log(e.Data); };
-                p.Exited += OnWinwsExited;
-                stopRequested = false;
-                p.Start();
-                p.BeginOutputReadLine();
-                p.BeginErrorReadLine();
-                winws = p;
-                Log("Обход включён: " + current.Display + " (PID " + p.Id + ")");
-                if (ytCheck.Checked || tgWebCheck.Checked) TgUpAsync();
-                if (tgCheck.Checked) TgProxyStartAsync();
+                    Process p = LaunchWinws(gen, s, exe);
+                    if (p == null) continue;
+                    if (p.WaitForExit(1000))
+                    {
+                        Log("Стратегия " + s.Display + ": winws.exe сразу завершился.");
+                        DropCandidate(p);
+                        continue;
+                    }
+                    if (!canCheck)
+                    {
+                        FinishSelect(gen, s, "Стратегия: " + s.Display + " (без проверки: нет curl.exe)", false, false);
+                        return;
+                    }
+                    List<string> failed;
+                    int passed = RunChecks(curl, out failed);
+                    if (!SelectAlive(gen)) return; // Stop() already killed the candidate
+                    if (passed == CheckTargets.Length && !p.HasExited)
+                    {
+                        FinishSelect(gen, s, "Стратегия: " + s.Display + " (проверка пройдена)", false, true);
+                        return;
+                    }
+                    Log("Стратегия " + s.Display + ": проверка не пройдена (" + passed + " из " + CheckTargets.Length +
+                        (failed.Count > 0 ? "; не открылись: " + string.Join(", ", failed.ToArray()) : "; winws.exe завершился") + ").");
+                    if (passed > bestScore) { bestScore = passed; best = s; }
+                    DropCandidate(p);
+                }
+
+                if (!SelectAlive(gen)) return;
+                if (best != null)
+                {
+                    Process p = LaunchWinws(gen, best, exe);
+                    if (p != null && !p.WaitForExit(1000))
+                    {
+                        FinishSelect(gen, best, "[!] Ни одна стратегия не прошла проверку. Запущена " + best.Display +
+                            " (пройдено " + bestScore + " из " + CheckTargets.Length + " проверок).", true, false);
+                        return;
+                    }
+                    if (p != null) DropCandidate(p);
+                }
+                FinishSelect(gen, null, "[!] Не удалось запустить ни одну стратегию.", true, false);
             }
             catch (Exception ex)
             {
-                Log("Ошибка запуска: " + ex.Message);
-                MessageBox.Show(this, "Не удалось запустить winws.exe:\n" + ex.Message, "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                busy = false;
-                SaveState();
-                UpdateUi();
+                Log("Ошибка подбора стратегии: " + ex.Message);
+                lock (winwsLock) { if (gen != selectGen) return; }
+                FinishSelect(gen, null, null, true, false);
             }
         }
 
+        // Starts winws with the strategy and makes it the current process. Returns null if parsing/starting failed
+        // or the selection was cancelled. Never shows UI.
+        Process LaunchWinws(int gen, Strategy s, string exe)
+        {
+            string problem;
+            string args = Core.ParseBat(Path.Combine(Core.Root, s.FileName), out problem);
+            if (args == null || problem != null)
+            {
+                Log("Ошибка разбора " + s.FileName + ": " + problem);
+                if (args == null) return null;
+            }
+            ProcessStartInfo psi = new ProcessStartInfo(exe, args);
+            psi.WorkingDirectory = Core.BinDir;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+
+            Process p = new Process();
+            p.StartInfo = psi;
+            p.EnableRaisingEvents = true;
+            p.OutputDataReceived += delegate(object o, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log(e.Data); };
+            p.ErrorDataReceived += delegate(object o, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log(e.Data); };
+            p.Exited += OnWinwsExited;
+            lock (winwsLock)
+            {
+                if (exiting || gen != selectGen) return null;
+                try
+                {
+                    p.Start();
+                    stopRequested = false;
+                    winws = p;
+                }
+                catch (Exception ex)
+                {
+                    Log("Ошибка запуска " + s.Display + ": " + ex.Message);
+                    return null;
+                }
+            }
+            try { p.BeginOutputReadLine(); p.BeginErrorReadLine(); } catch (Exception) { }
+            Log("Проверка стратегии " + s.Display + " (PID " + p.Id + ")");
+            return p;
+        }
+
+        // Stops a failed candidate. It is detached from 'winws' first, so the watchdog ignores its exit.
+        void DropCandidate(Process p)
+        {
+            lock (winwsLock) { if (winws == p) winws = null; }
+            try { if (!p.HasExited) { p.Kill(); p.WaitForExit(3000); } }
+            catch (Exception) { }
+        }
+
+        // Ends the selection on the UI thread (if it was not cancelled meanwhile). s == null: nothing is running.
+        void FinishSelect(int gen, Strategy s, string message, bool failed, bool verified)
+        {
+            UiPost(delegate
+            {
+                lock (winwsLock)
+                {
+                    if (gen != selectGen || !selecting) return;
+                    selecting = false;
+                }
+                selectText = null;
+                if (s != null)
+                {
+                    current = s;
+                    selectFailed = failed;
+                    if (verified) lastGood = s.FileName;
+                }
+                if (message != null) Log(message);
+                if (s != null && failed) Balloon("Ни одна стратегия не прошла проверку. Запущена " + s.Display + ", подробности в журнале.");
+                if (s == null && failed) Balloon("Не удалось включить обход, подробности в журнале.");
+                if (s != null && !IsRunning)
+                {
+                    // winws died after the check, while the watchdog was muted by 'selecting'
+                    lock (winwsLock) { winws = null; }
+                    Log("winws.exe завершился.");
+                    Balloon("winws.exe завершился, обход выключен.");
+                }
+                SaveState();
+                UpdateUi();
+            });
+        }
+
+        // Runs all CheckTargets in parallel; returns how many succeeded, 'failed' gets the names of the rest.
+        static int RunChecks(string curl, out List<string> failed)
+        {
+            int n = CheckTargets.Length;
+            bool[] ok = new bool[n];
+            Thread[] threads = new Thread[n];
+            for (int i = 0; i < n; i++)
+            {
+                int k = i;
+                threads[i] = new Thread(delegate() { ok[k] = CurlOk(curl, CheckTargets[k][1]); });
+                threads[i].IsBackground = true;
+                threads[i].Start();
+            }
+            foreach (Thread t in threads) t.Join();
+            failed = new List<string>();
+            int passed = 0;
+            for (int i = 0; i < n; i++) { if (ok[i]) passed++; else failed.Add(CheckTargets[i][0]); }
+            return passed;
+        }
+
+        static bool CurlOk(string curl, string args)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(curl, CurlBaseArgs + args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                using (Process p = Process.Start(psi))
+                {
+                    if (!p.WaitForExit(8000))
+                    {
+                        try { p.Kill(); } catch (Exception) { }
+                        return false;
+                    }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        // Stops winws and cancels a running selection. UI thread only.
         void Stop(bool quiet)
         {
-            Process p = winws;
-            stopRequested = true;
+            Process p;
+            bool wasSelecting;
+            lock (winwsLock)
+            {
+                wasSelecting = selecting;
+                selecting = false;
+                selectGen++;        // cancels the worker
+                stopRequested = true;
+                p = winws;
+                winws = null;
+            }
+            selectText = null;
             try
             {
                 if (p != null && !p.HasExited)
                 {
                     p.Kill();
                     p.WaitForExit(3000);
-                    if (!quiet) Log("Обход выключен.");
+                    if (!quiet && !wasSelecting) Log("Обход выключен.");
                 }
             }
             catch (Exception ex) { Log("Ошибка остановки: " + ex.Message); }
-            winws = null;
-            if (!quiet && !exiting) { TgDownAsync(); TgProxyStopAsync(); }
+            if (wasSelecting && !quiet) Log("Подбор стратегии отменён, обход выключен.");
+            selectFailed = false;
             if (!exiting)
             {
                 SaveState();
@@ -3036,22 +2546,24 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             }
         }
 
-        // Watchdog: called on a thread-pool thread when winws exits.
+        // Watchdog: called on a thread-pool thread when winws exits. Muted during selection (the worker handles it).
         void OnWinwsExited(object sender, EventArgs e)
         {
             Process p = sender as Process;
-            if (stopRequested || exiting || p == null || p != winws) return;
+            if (exiting || p == null) return;
+            lock (winwsLock) { if (stopRequested || selecting || p != winws) return; }
             int code = -1;
             try { code = p.ExitCode; } catch (Exception) { }
             try
             {
                 BeginInvoke(new MethodInvoker(delegate
                 {
-                    if (p != winws) return;
-                    winws = null;
+                    lock (winwsLock)
+                    {
+                        if (p != winws || selecting) return;
+                        winws = null;
+                    }
                     Log("winws.exe завершился (код " + code + ")");
-                    TgDownAsync();
-                    TgProxyStopAsync();
                     SaveState();
                     UpdateUi();
                     tray.ShowBalloonTip(5000, "Zapret GUI", "winws.exe завершился (код " + code + ")", ToolTipIcon.Warning);
@@ -3253,7 +2765,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             saveRestartBtn = MakeButton("Сохранить и перезапустить обход");
             saveRestartBtn.Click += delegate
             {
-                if (Save()) { if (main.IsRunning) main.RestartIfRunning(); else main.Log("Обход выключен, перезапуск не требуется."); }
+                if (Save()) { if (main.IsActive) main.RestartIfRunning(); else main.Log("Обход выключен, перезапуск не требуется."); }
             };
             notepadBtn = MakeButton("Открыть в Блокноте");
             notepadBtn.Click += delegate
@@ -3889,11 +3401,11 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             });
         }
 
-        // ---------- 6. Updates and WARP account ----------
+        // ---------- 6. Updates ----------
 
         void BuildUpdates()
         {
-            // Update settings and the WARP reset moved to the "Настройки" tab; the update button lives on "Главная".
+            // Update settings moved to the "Настройки" tab; the update button lives on "Главная".
         }
 
         public void StartupRefresh()
@@ -4243,1088 +3755,6 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         }
     }
 
-    // ---------- built-in Telegram proxy: port of Flowseal/tg-ws-proxy v1.11.2 (proxy/tg_ws_proxy.py, bridge.py, pool.py, raw_websocket.py) ----------
-    // Telegram Desktop speaks obfuscated2 MTProto to 127.0.0.1:1443 (secret "dd..."); each connection is decrypted,
-    // re-encrypted with a fresh relay init and sent over WebSocket (wss://kwsN.web.telegram.org/apiws) to Telegram.
-    // Ported: handshake, DC/media/test-DC detection, relay init, AES-256-CTR re-encryption, packet splitting, WS pool
-    // (4 per DC, 120 s max age, backoff), SNI fronting retry, plain TCP fallback. Not ported: Cloudflare proxy/worker/H2 fallback, Fake TLS.
-
-    // AES-256-CTR with a 128-bit big-endian counter, built on AES-ECB.
-    sealed class AesCtr : IDisposable
-    {
-        readonly SymmetricAlgorithm aes;
-        readonly ICryptoTransform ecb;
-        readonly byte[] counter = new byte[16];
-        byte[] ks = new byte[0];
-        int ksPos;
-
-        public AesCtr(byte[] key, int keyOff, byte[] iv, int ivOff)
-        {
-            aes = new AesCryptoServiceProvider();
-            aes.Mode = CipherMode.ECB;
-            aes.Padding = PaddingMode.None;
-            byte[] k = new byte[32];
-            Buffer.BlockCopy(key, keyOff, k, 0, 32);
-            aes.Key = k;
-            ecb = aes.CreateEncryptor();
-            Buffer.BlockCopy(iv, ivOff, counter, 0, 16);
-        }
-
-        // XORs data in place with the key stream.
-        public void Apply(byte[] data, int off, int len)
-        {
-            int i = 0;
-            while (i < len)
-            {
-                if (ksPos >= ks.Length) Refill(len - i);
-                int n = Math.Min(len - i, ks.Length - ksPos);
-                for (int j = 0; j < n; j++) data[off + i + j] ^= ks[ksPos + j];
-                ksPos += n;
-                i += n;
-            }
-        }
-
-        void Refill(int need)
-        {
-            int blocks = Math.Max(1, Math.Min((need + 15) / 16, 4096));
-            byte[] ctrs = new byte[blocks * 16];
-            for (int b = 0; b < blocks; b++)
-            {
-                Buffer.BlockCopy(counter, 0, ctrs, b * 16, 16);
-                for (int c = 15; c >= 0; c--) { if (++counter[c] != 0) break; }
-            }
-            if (ks.Length != ctrs.Length) ks = new byte[ctrs.Length];
-            ecb.TransformBlock(ctrs, 0, ctrs.Length, ks, 0);
-            ksPos = 0;
-        }
-
-        public void Skip(int n) { Apply(new byte[n], 0, n); }
-
-        public void Dispose()
-        {
-            try { ecb.Dispose(); aes.Dispose(); } catch (Exception) { }
-        }
-    }
-
-    // Client WebSocket over a raw TLS stream: connects to a fixed IP with its own Host/SNI (raw_websocket.py).
-    sealed class RawWs
-    {
-        const int OpCont = 0x0, OpBinary = 0x2, OpClose = 0x8, OpPing = 0x9, OpPong = 0xA;
-        const int MaxMessage = 16 * 1024 * 1024;
-        static readonly RandomNumberGenerator Rng = new RNGCryptoServiceProvider();
-
-        readonly TcpClient tcp;
-        readonly Stream s;
-        readonly object wlock = new object();
-        readonly MemoryStream frag = new MemoryStream();
-        public readonly DateTime Created = DateTime.UtcNow;
-        volatile bool closed;
-
-        RawWs(TcpClient tcp, Stream s) { this.tcp = tcp; this.s = s; }
-
-        public bool Closed { get { return closed; } }
-
-        public static RawWs Connect(string ip, string domain, string path, string sni, int timeoutMs)
-        {
-            TcpClient tcp = new TcpClient(AddressFamily.InterNetwork);
-            try
-            {
-                IAsyncResult ar = tcp.BeginConnect(ip, 443, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(Math.Min(timeoutMs, 10000))) throw new TimeoutException("TCP connect timeout");
-                tcp.EndConnect(ar);
-                TgWsProxy.SetSockOpts(tcp);
-                tcp.ReceiveTimeout = timeoutMs;
-                tcp.SendTimeout = timeoutMs;
-                bool fronted = sni != null;
-                // Fronting (sni set): chain is verified, the host name is not (create_ssl_context(check_hostname=False)).
-                SslStream ssl = new SslStream(tcp.GetStream(), false, delegate(object o, X509Certificate c, X509Chain ch, SslPolicyErrors e)
-                {
-                    if (e == SslPolicyErrors.None) return true;
-                    return fronted && e == SslPolicyErrors.RemoteCertificateNameMismatch;
-                });
-                ssl.AuthenticateAsClient(fronted ? sni : domain, null, (SslProtocols)3072, false); // TLS 1.2
-
-                byte[] keyRaw = new byte[16];
-                Rng.GetBytes(keyRaw);
-                string req = "GET " + path + " HTTP/1.1\r\n" +
-                    "Host: " + domain + "\r\n" +
-                    "Upgrade: websocket\r\n" +
-                    "Connection: Upgrade\r\n" +
-                    "Sec-WebSocket-Key: " + Convert.ToBase64String(keyRaw) + "\r\n" +
-                    "Sec-WebSocket-Version: 13\r\n" +
-                    "Sec-WebSocket-Protocol: binary\r\n\r\n";
-                byte[] rb = Encoding.ASCII.GetBytes(req);
-                ssl.Write(rb, 0, rb.Length);
-                ssl.Flush();
-
-                string first = null;
-                while (true)
-                {
-                    string line = ReadLine(ssl);
-                    if (line == null || line.Length == 0) break;
-                    if (first == null) first = line;
-                }
-                if (first == null) throw new IOException("WS: пустой ответ");
-                string[] parts = first.Split(new char[] { ' ' }, 3);
-                int status = 0;
-                if (parts.Length >= 2) int.TryParse(parts[1], out status);
-                if (status != 101) throw new IOException("WS: HTTP " + first);
-                tcp.ReceiveTimeout = 0;
-                tcp.SendTimeout = 0;
-                return new RawWs(tcp, ssl);
-            }
-            catch (Exception)
-            {
-                try { tcp.Close(); } catch (Exception) { }
-                throw;
-            }
-        }
-
-        static string ReadLine(Stream st)
-        {
-            StringBuilder sb = new StringBuilder();
-            while (true)
-            {
-                int b = st.ReadByte();
-                if (b < 0) return sb.Length > 0 ? sb.ToString() : null;
-                if (b == '\n') return sb.ToString().TrimEnd('\r');
-                if (sb.Length > 8192) throw new IOException("WS: слишком длинный заголовок");
-                sb.Append((char)b);
-            }
-        }
-
-        static byte[] BuildFrame(int opcode, byte[] data, int off, int len)
-        {
-            int hl = 2 + (len < 126 ? 0 : (len < 65536 ? 2 : 8)) + 4;
-            byte[] f = new byte[hl + len];
-            f[0] = (byte)(0x80 | opcode);
-            int p = 2;
-            if (len < 126) f[1] = (byte)(0x80 | len);
-            else if (len < 65536) { f[1] = 0x80 | 126; f[2] = (byte)(len >> 8); f[3] = (byte)len; p = 4; }
-            else
-            {
-                f[1] = 0x80 | 127;
-                long l = len;
-                for (int i = 0; i < 8; i++) f[2 + i] = (byte)(l >> (56 - 8 * i));
-                p = 10;
-            }
-            byte[] mask = new byte[4];
-            Rng.GetBytes(mask);
-            Buffer.BlockCopy(mask, 0, f, p, 4);
-            p += 4;
-            for (int i = 0; i < len; i++) f[p + i] = (byte)(data[off + i] ^ mask[i & 3]);
-            return f;
-        }
-
-        void WriteRaw(byte[] f)
-        {
-            lock (wlock)
-            {
-                s.Write(f, 0, f.Length);
-                s.Flush();
-            }
-        }
-
-        public void Send(byte[] data)
-        {
-            if (closed) throw new IOException("WebSocket closed");
-            WriteRaw(BuildFrame(OpBinary, data, 0, data.Length));
-        }
-
-        public void SendBatch(List<byte[]> parts)
-        {
-            if (closed) throw new IOException("WebSocket closed");
-            if (parts.Count == 1) { Send(parts[0]); return; }
-            MemoryStream ms = new MemoryStream();
-            foreach (byte[] p in parts)
-            {
-                byte[] f = BuildFrame(OpBinary, p, 0, p.Length);
-                ms.Write(f, 0, f.Length);
-            }
-            WriteRaw(ms.ToArray());
-        }
-
-        void ReadExact(byte[] buf, int len)
-        {
-            int got = 0;
-            while (got < len)
-            {
-                int n = s.Read(buf, got, len - got);
-                if (n <= 0) throw new EndOfStreamException("WS: соединение закрыто");
-                got += n;
-            }
-        }
-
-        // Next complete message, or null when the server closed the WebSocket.
-        public byte[] Recv()
-        {
-            byte[] hdr = new byte[8];
-            while (!closed)
-            {
-                ReadExact(hdr, 2);
-                bool fin = (hdr[0] & 0x80) != 0;
-                int opcode = hdr[0] & 0x0F;
-                bool masked = (hdr[1] & 0x80) != 0;
-                long length = hdr[1] & 0x7F;
-                if (length == 126) { ReadExact(hdr, 2); length = (hdr[0] << 8) | hdr[1]; }
-                else if (length == 127)
-                {
-                    ReadExact(hdr, 8);
-                    length = 0;
-                    for (int i = 0; i < 8; i++) length = (length << 8) | hdr[i];
-                }
-                if (length > MaxMessage || length < 0) throw new IOException("WS: слишком большой кадр (" + length + ")");
-                byte[] mask = null;
-                if (masked) { mask = new byte[4]; ReadExact(mask, 4); }
-                byte[] payload = new byte[length];
-                ReadExact(payload, (int)length);
-                if (mask != null) for (int i = 0; i < payload.Length; i++) payload[i] ^= mask[i & 3];
-
-                if (opcode == OpClose)
-                {
-                    closed = true;
-                    try { WriteRaw(BuildFrame(OpClose, payload, 0, Math.Min(2, payload.Length))); } catch (Exception) { }
-                    return null;
-                }
-                if (opcode == OpPing)
-                {
-                    try { WriteRaw(BuildFrame(OpPong, payload, 0, payload.Length)); } catch (Exception) { }
-                    continue;
-                }
-                if (opcode == OpPong) continue;
-                if (opcode == OpCont || opcode == 0x1 || opcode == OpBinary)
-                {
-                    if (fin && frag.Length == 0) return payload;
-                    frag.Write(payload, 0, payload.Length);
-                    if (frag.Length > MaxMessage) throw new IOException("WS: слишком большое сообщение");
-                    if (!fin) continue;
-                    byte[] msg = frag.ToArray();
-                    frag.SetLength(0);
-                    return msg;
-                }
-            }
-            return null;
-        }
-
-        // Idle socket in the pool: too old, closed, or the server sent something / hung up.
-        public bool IsStale(DateTime now, double maxAgeSec)
-        {
-            if (closed || (now - Created).TotalSeconds >= maxAgeSec) return true;
-            try { return !tcp.Connected || tcp.Client.Poll(0, SelectMode.SelectRead); }
-            catch (Exception) { return true; }
-        }
-
-        public void Close()
-        {
-            if (!closed)
-            {
-                closed = true;
-                try { WriteRaw(BuildFrame(OpClose, new byte[0], 0, 0)); } catch (Exception) { }
-            }
-            try { tcp.Close(); } catch (Exception) { }
-        }
-    }
-
-    // Splits the re-encrypted client stream into MTProto transport packets, one WS frame each (bridge.py MsgSplitter).
-    sealed class MsgSplitter
-    {
-        readonly uint proto;
-        byte[] cbuf = new byte[0], pbuf = new byte[0];
-        int len;
-        bool disabled;
-
-        public MsgSplitter(uint proto) { this.proto = proto; }
-
-        public List<byte[]> Split(byte[] chunk, byte[] plain)
-        {
-            List<byte[]> parts = new List<byte[]>();
-            if (chunk.Length == 0) return parts;
-            if (disabled) { parts.Add(chunk); return parts; }
-            if (len + chunk.Length > cbuf.Length)
-            {
-                int cap = Math.Max(len + chunk.Length, cbuf.Length * 2);
-                Array.Resize(ref cbuf, cap);
-                Array.Resize(ref pbuf, cap);
-            }
-            Buffer.BlockCopy(chunk, 0, cbuf, len, chunk.Length);
-            Buffer.BlockCopy(plain, 0, pbuf, len, plain.Length);
-            len += chunk.Length;
-
-            int off = 0;
-            while (off < len)
-            {
-                int pl = NextPacketLen(off, len - off);
-                if (pl < 0) break;            // incomplete
-                if (pl == 0)                  // unknown framing: pass the rest through as is from now on
-                {
-                    parts.Add(Slice(off, len - off));
-                    off = len;
-                    disabled = true;
-                    break;
-                }
-                parts.Add(Slice(off, pl));
-                off += pl;
-            }
-            if (off > 0)
-            {
-                Buffer.BlockCopy(cbuf, off, cbuf, 0, len - off);
-                Buffer.BlockCopy(pbuf, off, pbuf, 0, len - off);
-                len -= off;
-            }
-            return parts;
-        }
-
-        public byte[] Flush()
-        {
-            if (len == 0) return null;
-            byte[] t = Slice(0, len);
-            len = 0;
-            return t;
-        }
-
-        byte[] Slice(int off, int n)
-        {
-            byte[] r = new byte[n];
-            Buffer.BlockCopy(cbuf, off, r, 0, n);
-            return r;
-        }
-
-        // -1 = need more data, 0 = cannot parse, otherwise the packet length.
-        int NextPacketLen(int off, int avail)
-        {
-            if (avail <= 0) return -1;
-            if (proto == TgWsProxy.ProtoAbridged)
-            {
-                int first = pbuf[off];
-                long payload;
-                int header;
-                if (first == 0x7F || first == 0xFF)
-                {
-                    if (avail < 4) return -1;
-                    payload = (pbuf[off + 1] | (pbuf[off + 2] << 8) | (pbuf[off + 3] << 16)) * 4L;
-                    header = 4;
-                }
-                else
-                {
-                    payload = (first & 0x7F) * 4L;
-                    header = 1;
-                }
-                if (payload <= 0) return 0;
-                long pl = header + payload;
-                if (pl > int.MaxValue) return 0;
-                return avail < pl ? -1 : (int)pl;
-            }
-            if (proto == TgWsProxy.ProtoIntermediate || proto == TgWsProxy.ProtoPadded)
-            {
-                if (avail < 4) return -1;
-                long payload = (uint)(pbuf[off] | (pbuf[off + 1] << 8) | (pbuf[off + 2] << 16) | (pbuf[off + 3] << 24)) & 0x7FFFFFFF;
-                if (payload <= 0) return 0;
-                long pl = 4 + payload;
-                if (pl > int.MaxValue) return 0;
-                return avail < pl ? -1 : (int)pl;
-            }
-            return 0;
-        }
-    }
-
-    sealed class TgWsProxy
-    {
-        public const uint ProtoAbridged = 0xEFEFEFEF, ProtoIntermediate = 0xEEEEEEEE, ProtoPadded = 0xDDDDDDDD;
-        const int HandshakeLen = 64, SkipLen = 8, PrekeyLen = 32, IvLen = 16, ProtoTagPos = 56, DcIdxPos = 60;
-        const int PoolSize = 4;
-        const double PoolMaxAge = 120.0;
-        const int BufSize = 256 * 1024;
-        const string WsPath = "/apiws", WsPathTest = "/apiws_test";
-        const string FrontingSni = "sprinthost.ru";
-
-        // config.py dc_redirects default: only DC2 and DC4 go over WS, the others use the fallback.
-        static readonly Dictionary<int, string> DcRedirects = new Dictionary<int, string> { { 2, "149.154.167.220" }, { 4, "149.154.167.220" } };
-        static readonly Dictionary<int, string> DcDefaultIps = new Dictionary<int, string>
-        {
-            { 1, "149.154.175.50" }, { 2, "149.154.167.51" }, { 3, "149.154.175.100" },
-            { 4, "149.154.167.91" }, { 5, "149.154.171.5" }, { 203, "91.105.192.100" }
-        };
-        static readonly Dictionary<int, string> DcTestIps = new Dictionary<int, string>
-        {
-            { 1, "149.154.175.10" }, { 2, "149.154.167.40" }, { 3, "149.154.175.117" }
-        };
-        static readonly RandomNumberGenerator Rng = new RNGCryptoServiceProvider();
-
-        readonly byte[] secret;
-        readonly int wantPort;
-        readonly Action<string> log;
-        TcpListener listener;
-        volatile bool stopping;
-        readonly ManualResetEvent stopEvt = new ManualResetEvent(false);
-        readonly object sync = new object();
-        readonly HashSet<TcpClient> clients = new HashSet<TcpClient>();
-        readonly HashSet<RawWs> sessions = new HashSet<RawWs>();
-
-        // pool state, guarded by sync; key = "dc|media|test"
-        readonly Dictionary<string, Queue<RawWs>> idle = new Dictionary<string, Queue<RawWs>>();
-        readonly HashSet<string> refilling = new HashSet<string>();
-        readonly Dictionary<string, int> refillFailures = new Dictionary<string, int>();
-        readonly Dictionary<string, DateTime> refillAfter = new Dictionary<string, DateTime>();
-        volatile bool tryFrontingFirst;
-
-        // tcp fallback backoff (bridge.py _tcp_failures), guarded by sync
-        readonly Dictionary<string, int> tcpFailures = new Dictionary<string, int>();
-        readonly Dictionary<string, DateTime> tcpRetryAfter = new Dictionary<string, DateTime>();
-        readonly HashSet<string> tcpConnecting = new HashSet<string>();
-
-        // log throttling: first connection of each kind is logged, the rest goes into the minute summary
-        readonly HashSet<string> seenRoutes = new HashSet<string>();
-        int statConn, statWs, statTcp, statFail, statBad;
-        DateTime nextStats = DateTime.UtcNow.AddSeconds(60);
-
-        public int Port { get; private set; }
-
-        public TgWsProxy(byte[] secret, int port, Action<string> log)
-        {
-            this.secret = secret;
-            this.wantPort = port;
-            this.log = log;
-        }
-
-        void L(string msg) { try { log("TG-прокси: " + msg); } catch (Exception) { } }
-
-        public static void SetSockOpts(TcpClient c)
-        {
-            try { c.NoDelay = true; } catch (Exception) { }
-            try { c.ReceiveBufferSize = BufSize; c.SendBufferSize = BufSize; } catch (Exception) { }
-        }
-
-        static string Key(int dc, bool media, bool test) { return dc + "|" + (media ? "1" : "0") + "|" + (test ? "1" : "0"); }
-
-        static string DcTag(int dc, bool media) { return "DC" + dc + (media ? " медиа" : ""); }
-
-        // Throws if the port cannot be bound.
-        public void Start()
-        {
-            listener = new TcpListener(IPAddress.Loopback, wantPort);
-            listener.Server.NoDelay = true;
-            listener.Start(128);
-            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            Thread t = new Thread(AcceptLoop);
-            t.IsBackground = true;
-            t.Name = "tgproxy-accept";
-            t.Start();
-            Thread m = new Thread(Maintenance);
-            m.IsBackground = true;
-            m.Name = "tgproxy-pool";
-            m.Start();
-        }
-
-        public void Stop()
-        {
-            stopping = true;
-            stopEvt.Set();
-            try { if (listener != null) listener.Stop(); } catch (Exception) { }
-            List<TcpClient> cs;
-            List<RawWs> ws;
-            lock (sync)
-            {
-                cs = new List<TcpClient>(clients);
-                ws = new List<RawWs>(sessions);
-                foreach (Queue<RawWs> q in idle.Values) ws.AddRange(q);
-                clients.Clear();
-                sessions.Clear();
-                idle.Clear();
-            }
-            foreach (TcpClient c in cs) { try { c.Close(); } catch (Exception) { } }
-            foreach (RawWs w in ws) { try { w.Close(); } catch (Exception) { } }
-        }
-
-        void AcceptLoop()
-        {
-            while (!stopping)
-            {
-                TcpClient c;
-                try { c = listener.AcceptTcpClient(); }
-                catch (Exception ex)
-                {
-                    if (!stopping) L("ошибка приёма соединения: " + ex.Message);
-                    if (stopping) return;
-                    Thread.Sleep(1000);
-                    continue;
-                }
-                lock (sync)
-                {
-                    if (stopping) { try { c.Close(); } catch (Exception) { } return; }
-                    clients.Add(c);
-                    statConn++;
-                }
-                Thread t = new Thread(delegate() { HandleClient(c); });
-                t.IsBackground = true;
-                t.Start();
-            }
-        }
-
-        // ---- pool (pool.py _WsPool) ----
-
-        static List<string> WsDomains(int dc, bool media)
-        {
-            if (dc == 203) dc = 2;
-            List<string> d = new List<string>();
-            if (media) d.Add("kws" + dc + "-1.web.telegram.org");
-            d.Add("kws" + dc + ".web.telegram.org");
-            return d;
-        }
-
-        RawWs ConnectOne(string ip, List<string> domains, string path)
-        {
-            foreach (string domain in domains)
-            {
-                bool[] modes = tryFrontingFirst ? new bool[] { true, false } : new bool[] { false, true };
-                foreach (bool fronted in modes)
-                {
-                    if (stopping) return null;
-                    try
-                    {
-                        RawWs ws = RawWs.Connect(ip, domain, path, fronted ? FrontingSni : null, fronted ? 7000 : 8000);
-                        tryFrontingFirst = fronted;
-                        return ws;
-                    }
-                    catch (Exception) { }
-                }
-            }
-            return null;
-        }
-
-        RawWs PoolGet(int dc, bool media, bool test)
-        {
-            string ip;
-            if (!DcRedirects.TryGetValue(dc, out ip)) return null;
-            string key = Key(dc, media, test);
-            DateTime now = DateTime.UtcNow;
-            List<RawWs> stale = new List<RawWs>();
-            RawWs hit = null;
-            lock (sync)
-            {
-                Queue<RawWs> q;
-                if (!idle.TryGetValue(key, out q)) { q = new Queue<RawWs>(); idle[key] = q; }
-                while (q.Count > 0)
-                {
-                    RawWs w = q.Dequeue();
-                    if (w.IsStale(now, PoolMaxAge)) { stale.Add(w); continue; }
-                    hit = w;
-                    break;
-                }
-            }
-            foreach (RawWs w in stale) w.Close();
-            ScheduleRefill(dc, media, test);
-            return hit;
-        }
-
-        bool InBackoff(int dc, bool media, bool test)
-        {
-            DateTime after;
-            lock (sync) return refillAfter.TryGetValue(Key(dc, media, test), out after) && DateTime.UtcNow < after;
-        }
-
-        void ScheduleRefill(int dc, bool media, bool test)
-        {
-            string ip;
-            if (stopping || !DcRedirects.TryGetValue(dc, out ip)) return;
-            string key = Key(dc, media, test);
-            int needed;
-            lock (sync)
-            {
-                DateTime after;
-                if (refilling.Contains(key) || (refillAfter.TryGetValue(key, out after) && DateTime.UtcNow < after)) return;
-                Queue<RawWs> q;
-                if (!idle.TryGetValue(key, out q)) { q = new Queue<RawWs>(); idle[key] = q; }
-                needed = PoolSize - q.Count;
-                if (needed <= 0) return;
-                refilling.Add(key);
-            }
-            List<string> domains = WsDomains(dc, media);
-            string path = test ? WsPathTest : WsPath;
-            int pending = needed, connected = 0;
-            for (int i = 0; i < needed; i++)
-            {
-                ThreadPool.QueueUserWorkItem(delegate
-                {
-                    RawWs ws = null;
-                    try { ws = ConnectOne(ip, domains, path); } catch (Exception) { }
-                    bool last;
-                    lock (sync)
-                    {
-                        if (ws != null)
-                        {
-                            Queue<RawWs> q;
-                            if (stopping || !idle.TryGetValue(key, out q)) { ws.Close(); ws = null; }
-                            else { q.Enqueue(ws); connected++; }
-                        }
-                        last = --pending == 0;
-                        if (last)
-                        {
-                            refilling.Remove(key);
-                            if (connected > 0)
-                            {
-                                int f;
-                                if (refillFailures.TryGetValue(key, out f) && !stopping) L(DcTag(dc, media) + ": связь с WebSocket восстановлена.");
-                                refillFailures.Remove(key);
-                                refillAfter.Remove(key);
-                            }
-                            else if (!stopping)
-                            {
-                                int f;
-                                refillFailures.TryGetValue(key, out f);
-                                f++;
-                                refillFailures[key] = f;
-                                double delay = Math.Min(1.0 * Math.Pow(2, Math.Min(f - 1, 12)), 3600.0);
-                                refillAfter[key] = DateTime.UtcNow.AddSeconds(delay);
-                                if (f == 1 || delay >= 60) L(DcTag(dc, media) + ": не удалось подключиться к " + domains[domains.Count - 1] + ", повтор через " + (int)delay + " с.");
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
-        // Warmup plus the rotation loop: drops stale idle sockets and keeps each bucket filled.
-        void Maintenance()
-        {
-            foreach (int dc in DcRedirects.Keys)
-                foreach (bool media in new bool[] { false, true })
-                    ScheduleRefill(dc, media, false);
-            while (!stopEvt.WaitOne(5000))
-            {
-                DateTime now = DateTime.UtcNow;
-                List<RawWs> stale = new List<RawWs>();
-                List<string> keys;
-                lock (sync)
-                {
-                    foreach (Queue<RawWs> q in idle.Values)
-                    {
-                        int n = q.Count;
-                        for (int i = 0; i < n; i++)
-                        {
-                            RawWs w = q.Dequeue();
-                            if (w.IsStale(now, PoolMaxAge)) stale.Add(w); else q.Enqueue(w);
-                        }
-                    }
-                    keys = new List<string>(idle.Keys);
-                }
-                foreach (RawWs w in stale) w.Close();
-                foreach (string k in keys)
-                {
-                    string[] p = k.Split('|');
-                    ScheduleRefill(int.Parse(p[0]), p[1] == "1", p[2] == "1");
-                }
-                if (now >= nextStats)
-                {
-                    nextStats = now.AddSeconds(60);
-                    int c, w2, t, f, b;
-                    lock (sync)
-                    {
-                        c = statConn; w2 = statWs; t = statTcp; f = statFail; b = statBad;
-                        statConn = statWs = statTcp = statFail = statBad = 0;
-                    }
-                    if (c > 0)
-                        L("за минуту соединений: " + c + " (WS " + w2 + ", TCP " + t + (f > 0 ? ", без связи " + f : "") + (b > 0 ? ", неверный секрет " + b : "") + ").");
-                }
-            }
-        }
-
-        // ---- per-connection handling (tg_ws_proxy.py _handle_client) ----
-
-        static void ReadExact(Stream s, byte[] buf, int len)
-        {
-            int got = 0;
-            while (got < len)
-            {
-                int n = s.Read(buf, got, len - got);
-                if (n <= 0) throw new EndOfStreamException();
-                got += n;
-            }
-        }
-
-        static byte[] Sha256Of(byte[] a, int off, int len, byte[] b)
-        {
-            byte[] buf = new byte[len + b.Length];
-            Buffer.BlockCopy(a, off, buf, 0, len);
-            Buffer.BlockCopy(b, 0, buf, len, b.Length);
-            using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(buf);
-        }
-
-        static uint ReadU32(byte[] b, int off) { return (uint)(b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)); }
-
-        // Random 64-byte init that cannot be mistaken for another protocol (utils.py RESERVED_*).
-        public static byte[] RandomInit()
-        {
-            byte[] r = new byte[HandshakeLen];
-            while (true)
-            {
-                Rng.GetBytes(r);
-                if (r[0] == 0xEF) continue;
-                uint start = (uint)((r[0] << 24) | (r[1] << 16) | (r[2] << 8) | r[3]);
-                if (start == 0x48454144 || start == 0x504F5354 || start == 0x47455420 || start == 0xEEEEEEEE ||
-                    start == 0xDDDDDDDD || start == 0x16030102 || start == 0x4F505449) continue;
-                if (r[4] == 0 && r[5] == 0 && r[6] == 0 && r[7] == 0) continue;
-                return r;
-            }
-        }
-
-        // _generate_relay_init: plain obfuscated2 init (no secret) with the client's proto tag and DC index.
-        static byte[] RelayInit(byte[] protoTag, int dcIdx)
-        {
-            byte[] rnd = RandomInit();
-            byte[] enc = (byte[])rnd.Clone();
-            using (AesCtr c = new AesCtr(rnd, SkipLen, rnd, SkipLen + PrekeyLen)) c.Apply(enc, 0, HandshakeLen);
-            byte[] tail = new byte[8];
-            Buffer.BlockCopy(protoTag, 0, tail, 0, 4);
-            tail[4] = (byte)(dcIdx & 0xFF);
-            tail[5] = (byte)((dcIdx >> 8) & 0xFF);
-            byte[] r2 = new byte[2];
-            Rng.GetBytes(r2);
-            tail[6] = r2[0];
-            tail[7] = r2[1];
-            byte[] result = (byte[])rnd.Clone();
-            for (int i = 0; i < 8; i++) result[ProtoTagPos + i] = (byte)(tail[i] ^ enc[ProtoTagPos + i] ^ rnd[ProtoTagPos + i]);
-            return result;
-        }
-
-        sealed class Ctx
-        {
-            public AesCtr CltDec, CltEnc, TgEnc, TgDec;
-            public void Dispose() { CltDec.Dispose(); CltEnc.Dispose(); TgEnc.Dispose(); TgDec.Dispose(); }
-        }
-
-        // _build_crypto_ctx
-        Ctx BuildCtx(byte[] hs, byte[] relay)
-        {
-            Ctx x = new Ctx();
-            x.CltDec = new AesCtr(Sha256Of(hs, SkipLen, PrekeyLen, secret), 0, hs, SkipLen + PrekeyLen);
-            byte[] rev = new byte[PrekeyLen + IvLen];
-            for (int i = 0; i < rev.Length; i++) rev[i] = hs[SkipLen + PrekeyLen + IvLen - 1 - i];
-            x.CltEnc = new AesCtr(Sha256Of(rev, 0, PrekeyLen, secret), 0, rev, PrekeyLen);
-            x.CltDec.Skip(HandshakeLen);
-
-            x.TgEnc = new AesCtr(relay, SkipLen, relay, SkipLen + PrekeyLen);
-            byte[] rrev = new byte[PrekeyLen + IvLen];
-            for (int i = 0; i < rrev.Length; i++) rrev[i] = relay[SkipLen + PrekeyLen + IvLen - 1 - i];
-            x.TgDec = new AesCtr(rrev, 0, rrev, PrekeyLen);
-            x.TgEnc.Skip(HandshakeLen);
-            return x;
-        }
-
-        void LogRouteOnce(string route, string text)
-        {
-            bool first;
-            lock (sync) first = seenRoutes.Add(route);
-            if (first) L(text);
-        }
-
-        void HandleClient(TcpClient c)
-        {
-            Ctx ctx = null;
-            try
-            {
-                SetSockOpts(c);
-                NetworkStream cs = c.GetStream();
-                byte[] hs = new byte[HandshakeLen];
-                c.ReceiveTimeout = 10000;
-                ReadExact(cs, hs, HandshakeLen);
-                c.ReceiveTimeout = 0;
-
-                // _try_handshake
-                byte[] dec = (byte[])hs.Clone();
-                using (AesCtr d = new AesCtr(Sha256Of(hs, SkipLen, PrekeyLen, secret), 0, hs, SkipLen + PrekeyLen)) d.Apply(dec, 0, HandshakeLen);
-                uint tag = ReadU32(dec, ProtoTagPos);
-                if (tag != ProtoAbridged && tag != ProtoIntermediate && tag != ProtoPadded)
-                {
-                    bool first;
-                    lock (sync) { statBad++; first = seenRoutes.Add("bad"); }
-                    if (first) L("неверное рукопожатие (другой секрет или протокол). Удалите прокси в Telegram и подключите заново.");
-                    byte[] sink = new byte[4096];
-                    while (cs.Read(sink, 0, sink.Length) > 0) { }
-                    return;
-                }
-                short dcIdx = (short)(dec[DcIdxPos] | (dec[DcIdxPos + 1] << 8));
-                int dc = Math.Abs((int)dcIdx);
-                bool media = dcIdx < 0;
-                bool test = dc >= 10000;
-                if (test) dc -= 10000;
-                byte[] protoTag = new byte[4];
-                Buffer.BlockCopy(dec, ProtoTagPos, protoTag, 0, 4);
-
-                byte[] relay = RelayInit(protoTag, media ? -dc : dc);
-                ctx = BuildCtx(hs, relay);
-
-                RawWs ws = PoolGet(dc, media, test);
-                if (ws == null && DcRedirects.ContainsKey(dc) && !InBackoff(dc, media, test))
-                    ws = ConnectOne(DcRedirects[dc], WsDomains(dc, media), test ? WsPathTest : WsPath); // pool miss: connect directly (upstream would try Cloudflare here)
-                if (ws == null)
-                {
-                    if (!TcpFallback(c, cs, relay, dc, media, test, ctx))
-                    {
-                        lock (sync) statFail++;
-                        LogRouteOnce("fail|" + dc + "|" + media, DcTag(dc, media) + (test ? " (тест)" : "") + ": нет пути к Telegram (WebSocket и TCP недоступны).");
-                    }
-                    return;
-                }
-                lock (sync)
-                {
-                    statWs++;
-                    if (stopping) { ws.Close(); return; }
-                    sessions.Add(ws);
-                }
-                LogRouteOnce("ws|" + dc + "|" + media, DcTag(dc, media) + (test ? " (тест)" : "") + " -> WebSocket.");
-                try
-                {
-                    ws.Send(relay);
-                    BridgeWs(c, cs, ws, ctx, new MsgSplitter(tag));
-                }
-                finally
-                {
-                    lock (sync) sessions.Remove(ws);
-                    ws.Close();
-                }
-            }
-            catch (Exception) { } // client gone, timeouts, shutdown: not worth a log line each
-            finally
-            {
-                lock (sync) clients.Remove(c);
-                try { c.Close(); } catch (Exception) { }
-                if (ctx != null) ctx.Dispose();
-            }
-        }
-
-        // bridge_ws_reencrypt: client -> decrypt -> encrypt -> WS frames; WS -> decrypt -> encrypt -> client.
-        void BridgeWs(TcpClient c, NetworkStream cs, RawWs ws, Ctx ctx, MsgSplitter splitter)
-        {
-            Thread up = new Thread(delegate()
-            {
-                try
-                {
-                    byte[] buf = new byte[65536];
-                    while (true)
-                    {
-                        int n = cs.Read(buf, 0, buf.Length);
-                        if (n <= 0)
-                        {
-                            byte[] tail = splitter.Flush();
-                            if (tail != null) ws.Send(tail);
-                            break;
-                        }
-                        byte[] plain = new byte[n];
-                        Buffer.BlockCopy(buf, 0, plain, 0, n);
-                        ctx.CltDec.Apply(plain, 0, n);
-                        byte[] chunk = (byte[])plain.Clone();
-                        ctx.TgEnc.Apply(chunk, 0, n);
-                        List<byte[]> parts = splitter.Split(chunk, plain);
-                        if (parts.Count > 0) ws.SendBatch(parts);
-                    }
-                }
-                catch (Exception) { }
-                ws.Close();
-                try { c.Close(); } catch (Exception) { }
-            });
-            up.IsBackground = true;
-            up.Start();
-            try
-            {
-                while (true)
-                {
-                    byte[] data = ws.Recv();
-                    if (data == null) break;
-                    ctx.TgDec.Apply(data, 0, data.Length);
-                    ctx.CltEnc.Apply(data, 0, data.Length);
-                    cs.Write(data, 0, data.Length);
-                }
-            }
-            catch (Exception) { }
-            ws.Close();
-            try { c.Close(); } catch (Exception) { }
-            up.Join(5000);
-        }
-
-        // _tcp_fallback: plain obfuscated2 straight to the DC on port 443, with backoff per address.
-        bool TcpFallback(TcpClient c, NetworkStream cs, byte[] relay, int dc, bool media, bool test, Ctx ctx)
-        {
-            string ip;
-            if (!(test ? DcTestIps : DcDefaultIps).TryGetValue(dc, out ip)) return false;
-            string key = ip + ":443";
-            lock (sync)
-            {
-                DateTime after;
-                if (tcpConnecting.Contains(key) || (tcpRetryAfter.TryGetValue(key, out after) && DateTime.UtcNow < after)) return false;
-                tcpConnecting.Add(key);
-            }
-            TcpClient r = new TcpClient(AddressFamily.InterNetwork);
-            try
-            {
-                try
-                {
-                    IAsyncResult ar = r.BeginConnect(ip, 443, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(10000)) throw new TimeoutException("timeout");
-                    r.EndConnect(ar);
-                    SetSockOpts(r);
-                    r.GetStream().Write(relay, 0, relay.Length);
-                }
-                catch (Exception ex)
-                {
-                    int f;
-                    double delay;
-                    lock (sync)
-                    {
-                        tcpConnecting.Remove(key);
-                        tcpFailures.TryGetValue(key, out f);
-                        f++;
-                        tcpFailures[key] = f;
-                        delay = Math.Min(30.0 * Math.Pow(2, Math.Min(f - 1, 7)), 3600.0);
-                        tcpRetryAfter[key] = DateTime.UtcNow.AddSeconds(delay);
-                    }
-                    L(DcTag(dc, media) + ": TCP к " + ip + " не удался (" + ex.Message + "), повтор через " + (int)delay + " с.");
-                    return false;
-                }
-                lock (sync)
-                {
-                    tcpConnecting.Remove(key);
-                    tcpFailures.Remove(key);
-                    tcpRetryAfter.Remove(key);
-                    statTcp++;
-                    if (stopping) return true;
-                    clients.Add(r);
-                }
-                LogRouteOnce("tcp|" + dc + "|" + media, DcTag(dc, media) + (test ? " (тест)" : "") + " -> TCP " + ip + ":443.");
-                NetworkStream rs = r.GetStream();
-                Thread up = new Thread(delegate()
-                {
-                    try
-                    {
-                        byte[] buf = new byte[65536];
-                        int n;
-                        while ((n = cs.Read(buf, 0, buf.Length)) > 0)
-                        {
-                            ctx.CltDec.Apply(buf, 0, n);
-                            ctx.TgEnc.Apply(buf, 0, n);
-                            rs.Write(buf, 0, n);
-                        }
-                    }
-                    catch (Exception) { }
-                    try { r.Close(); } catch (Exception) { }
-                    try { c.Close(); } catch (Exception) { }
-                });
-                up.IsBackground = true;
-                up.Start();
-                try
-                {
-                    byte[] buf = new byte[65536];
-                    int n;
-                    while ((n = rs.Read(buf, 0, buf.Length)) > 0)
-                    {
-                        ctx.TgDec.Apply(buf, 0, n);
-                        ctx.CltEnc.Apply(buf, 0, n);
-                        cs.Write(buf, 0, n);
-                    }
-                }
-                catch (Exception) { }
-                try { r.Close(); } catch (Exception) { }
-                try { c.Close(); } catch (Exception) { }
-                up.Join(5000);
-                return true;
-            }
-            finally
-            {
-                lock (sync) clients.Remove(r);
-                try { r.Close(); } catch (Exception) { }
-            }
-        }
-
-        // ---- ZapretGUI.exe --tgproxy-selftest ----
-
-        // Runs the proxy on a free port with a random secret, connects to it as Telegram Desktop would (obfuscated2,
-        // dd secret, DC 2), sends an unencrypted req_pq_multi and expects resPQ (0x05162463). 0 = OK, 1 = FAIL.
-        public static int SelfTest(Action<string> outp)
-        {
-            byte[] secret = new byte[16];
-            Rng.GetBytes(secret);
-            TgWsProxy p = new TgWsProxy(secret, 0, outp);
-            Stopwatch sw = Stopwatch.StartNew();
-            try
-            {
-                p.Start();
-                outp("Прокси слушает 127.0.0.1:" + p.Port);
-                using (TcpClient c = new TcpClient())
-                {
-                    c.Connect(IPAddress.Loopback, p.Port);
-                    c.ReceiveTimeout = 40000;
-                    NetworkStream s = c.GetStream();
-
-                    byte[] hs = RandomInit();
-                    hs[56] = hs[57] = hs[58] = hs[59] = 0xDD; // padded intermediate
-                    hs[60] = 2; hs[61] = 0;                    // DC 2
-                    AesCtr enc = new AesCtr(Sha256Of(hs, SkipLen, PrekeyLen, secret), 0, hs, SkipLen + PrekeyLen);
-                    byte[] encHs = (byte[])hs.Clone();
-                    enc.Apply(encHs, 0, HandshakeLen);
-                    byte[] init = (byte[])hs.Clone();
-                    Buffer.BlockCopy(encHs, ProtoTagPos, init, ProtoTagPos, 8);
-                    byte[] rev = new byte[PrekeyLen + IvLen];
-                    for (int i = 0; i < rev.Length; i++) rev[i] = hs[SkipLen + PrekeyLen + IvLen - 1 - i];
-                    AesCtr dec = new AesCtr(Sha256Of(rev, 0, PrekeyLen, secret), 0, rev, PrekeyLen);
-                    s.Write(init, 0, init.Length);
-
-                    // unencrypted message: auth_key_id 0, msg_id, length 20, req_pq_multi#be7e8ef1 nonce:int128
-                    byte[] msg = new byte[40];
-                    TimeSpan now = DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-                    long msgId = ((long)now.TotalSeconds << 32) | ((long)((now.TotalSeconds % 1) * 4294967296.0) & 0xFFFFFFFC);
-                    for (int i = 0; i < 8; i++) msg[8 + i] = (byte)(msgId >> (8 * i));
-                    msg[16] = 20;
-                    uint ctor = 0xbe7e8ef1;
-                    for (int i = 0; i < 4; i++) msg[20 + i] = (byte)(ctor >> (8 * i));
-                    byte[] nonce = new byte[16];
-                    Rng.GetBytes(nonce);
-                    Buffer.BlockCopy(nonce, 0, msg, 24, 16);
-                    byte[] padB = new byte[1];
-                    Rng.GetBytes(padB);
-                    int pad = padB[0] % 16;
-                    byte[] pkt = new byte[4 + msg.Length + pad];
-                    int plen = msg.Length + pad;
-                    for (int i = 0; i < 4; i++) pkt[i] = (byte)(plen >> (8 * i));
-                    Buffer.BlockCopy(msg, 0, pkt, 4, msg.Length);
-                    if (pad > 0) { byte[] pd = new byte[pad]; Rng.GetBytes(pd); Buffer.BlockCopy(pd, 0, pkt, 4 + msg.Length, pad); }
-                    enc.Apply(pkt, 0, pkt.Length);
-                    s.Write(pkt, 0, pkt.Length);
-
-                    byte[] lb = new byte[4];
-                    ReadExact(s, lb, 4);
-                    dec.Apply(lb, 0, 4);
-                    int rlen = (int)(ReadU32(lb, 0) & 0x7FFFFFFF);
-                    if (rlen < 24 || rlen > 65536) throw new IOException("неожиданная длина ответа " + rlen);
-                    byte[] resp = new byte[rlen];
-                    ReadExact(s, resp, rlen);
-                    dec.Apply(resp, 0, rlen);
-                    uint rc = ReadU32(resp, 20);
-                    bool authZero = true;
-                    for (int i = 0; i < 8; i++) if (resp[i] != 0) authZero = false;
-                    bool nonceOk = true;
-                    for (int i = 0; i < 16 && 24 + i < rlen; i++) if (resp[24 + i] != nonce[i]) nonceOk = false;
-                    enc.Dispose();
-                    dec.Dispose();
-                    if (authZero && rc == 0x05162463 && nonceOk)
-                    {
-                        outp("OK: resPQ от DC2 через WebSocket за " + sw.ElapsedMilliseconds + " мс (" + rlen + " байт).");
-                        return 0;
-                    }
-                    outp("FAIL: ответ не resPQ (конструктор 0x" + rc.ToString("x8") + ", nonce " + (nonceOk ? "совпал" : "не совпал") + ").");
-                    return 1;
-                }
-            }
-            catch (Exception ex)
-            {
-                outp("FAIL: " + ex.GetType().Name + ": " + ex.Message + " (" + sw.ElapsedMilliseconds + " мс)");
-                return 1;
-            }
-            finally
-            {
-                p.Stop();
-            }
-        }
-    }
-
     // ZapretGUI.exe --cleanup: headless removal of everything the GUI leaves on the system (used by unlocker.bat).
     // Does not touch the "zapret" Windows service (the bat handles it). Exit code 0 = ok, 1 = something failed.
     static class CleanupMode
@@ -5343,11 +3773,8 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             try { if (!Core.KillWinws(L)) ok = false; }
             catch (Exception ex) { ok = false; L("winws: " + ex.Message); }
 
-            try { if (!Core.TgTeardown(L)) ok = false; }
-            catch (Exception ex) { ok = false; L("Туннель: " + ex.Message); }
-
-            try { if (!Core.CleanupOldTgProxy(L)) ok = false; }
-            catch (Exception ex) { ok = false; L("Старый tg-ws-proxy: " + ex.Message); }
+            try { Core.RemoveLegacyVpn(L); }
+            catch (Exception ex) { L("Остатки VPN/TG: " + ex.Message); }
 
             try
             {
@@ -5573,8 +4000,6 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
 
             foreach (string a in argv)
                 if (a == "--cleanup") return CleanupMode.Run();
-            foreach (string a in argv)
-                if (a == "--tgproxy-selftest") return SelfTestMain();
             for (int i = 0; i + 1 < argv.Length; i++)
                 if (argv[i] == "--icon-preview") return AppIcons.Preview(argv[i + 1]);
                 else if (argv[i] == "--write-ico") return AppIcons.WriteIco(argv[i + 1]);
@@ -5639,25 +4064,5 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         }
 
         const string MutexNameStatic = "ZapretGUI_SingleInstance_Mutex";
-
-        [DllImport("kernel32.dll")]
-        static extern bool AttachConsole(int pid);
-
-        [DllImport("kernel32.dll")]
-        static extern IntPtr GetStdHandle(int n);
-
-        // --tgproxy-selftest: checks the built-in Telegram proxy end to end, prints OK/FAIL, exit code 0/1. Changes nothing on the system.
-        static int SelfTestMain()
-        {
-            IntPtr h = GetStdHandle(-11);
-            if (h == IntPtr.Zero || h == new IntPtr(-1)) AttachConsole(-1); // started from cmd without redirection
-            Console.OutputEncoding = new UTF8Encoding(false);
-            int rc = TgWsProxy.SelfTest(delegate(string m)
-            {
-                lock (typeof(Program)) Console.WriteLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + m);
-            });
-            Console.Out.Flush();
-            return rc;
-        }
     }
 }
