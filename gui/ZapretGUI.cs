@@ -2488,6 +2488,16 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                     List<string> failed;
                     int passed = RunChecks(curl, out failed);
                     if (!SelectAlive(gen)) return; // Stop() already killed the candidate
+                    // Every check failed on name resolution: the network/DNS is still settling (e.g. a VPN was just
+                    // turned off or secure DNS was just applied), not the strategy's fault. Wait and re-check it once.
+                    if (passed == 0 && failed.Count > 0 && failed.TrueForAll(f => f.Contains("curl 6") || f.Contains("Resolving timed out")) && !p.HasExited)
+                    {
+                        Log("Стратегия " + s.Display + ": сайты не находятся по DNS, сеть ещё не готова. Повтор через 2 с.");
+                        Thread.Sleep(2000);
+                        if (!SelectAlive(gen)) return;
+                        passed = RunChecks(curl, out failed);
+                        if (!SelectAlive(gen)) return;
+                    }
                     if (passed == CheckTargets.Length && !p.HasExited)
                     {
                         FinishSelect(gen, s, "Стратегия: " + s.Display + " (проверка пройдена)", false, true);
