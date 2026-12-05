@@ -14,3 +14,4 @@
 /zapret-*.zip*
 /bin/tg-ws-proxy/
 /ZapretGUI.log*
+/cfworker/.wrangler/

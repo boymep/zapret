@@ -301,7 +301,7 @@ namespace ZapretGUI
             catch (Exception ex) { log("Ошибка удаления автозапуска: " + ex.Message); return false; }
         }
 
-        // ---------- остатки удалённых функций (VPN через WARP, встроенный и внешний прокси Telegram) ----------
+        // ---------- остатки удалённых функций (VPN через WARP, внешний tg-ws-proxy) ----------
 
         // Тихо убирает то, что старые версии могли оставить в системе: службу туннеля AmneziaWG zapret-tg,
         // конфиги в %ProgramData%\ZapretGUI и внешний tg-ws-proxy. Ошибки только пишет в журнал, не бросает исключений.
@@ -313,7 +313,7 @@ namespace ZapretGUI
                 const string tunnel = "zapret-tg";
                 if (ServiceState("AmneziaWGTunnel$" + tunnel) != null)
                 {
-                    string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "AmneziaWG\amneziawg.exe");
+                    string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"AmneziaWG\amneziawg.exe");
                     int code;
                     if (File.Exists(exe)) RunTool(exe, "/uninstalltunnelservice " + tunnel, out code);
                     else { RunTool("sc.exe", "stop AmneziaWGTunnel$" + tunnel, out code); RunTool("sc.exe", "delete AmneziaWGTunnel$" + tunnel, out code); }
@@ -352,6 +352,165 @@ namespace ZapretGUI
             catch (Exception ex) { ok = false; log("Старый tg-ws-proxy: " + ex.Message); }
             return ok;
         }
+
+        // ---------- Telegram through the built-in proxy (TgProxy) and a Cloudflare Worker ----------
+
+        public const string TgProxyHost = "127.0.0.1";
+        public const int TgProxyPort = 1443;
+        public const string DefaultTgWorker = "edge-link-relay.boymep.workers.dev";
+
+        public static bool IsTgSecret(string s)
+        {
+            return s != null && Regex.IsMatch(s, "^[0-9a-f]{32}$");
+        }
+
+        public static string NewTgSecret()
+        {
+            byte[] b = new byte[16];
+            using (RNGCryptoServiceProvider rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
+            StringBuilder sb = new StringBuilder();
+            foreach (byte x in b) sb.Append(x.ToString("x2"));
+            return sb.ToString();
+        }
+
+        public static byte[] HexBytes(string hex)
+        {
+            byte[] b = new byte[hex.Length / 2];
+            for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            return b;
+        }
+
+        // "dd" prefix = padded intermediate mode, the same link tg-ws-proxy builds.
+        public static string TgProxyLink(string secret)
+        {
+            return "tg://proxy?server=" + TgProxyHost + "&port=" + TgProxyPort + "&secret=dd" + secret;
+        }
+
+        // Worker domains: hidden ini key tgWorker (comma-separated, tried in order), otherwise DefaultTgWorker.
+        public static List<string> TgWorkers(Dictionary<string, string> ini)
+        {
+            List<string> r = new List<string>();
+            string v;
+            if (ini != null && ini.TryGetValue("tgWorker", out v))
+                foreach (string part in v.Split(new char[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string d = part.Trim().ToLowerInvariant();
+                    int i = d.IndexOf("://");
+                    if (i >= 0) d = d.Substring(i + 3);
+                    i = d.IndexOf('/');
+                    if (i >= 0) d = d.Substring(0, i);
+                    if (Regex.IsMatch(d, "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$") && !r.Contains(d)) r.Add(d);
+                }
+            if (r.Count == 0) r.Add(DefaultTgWorker);
+            return r;
+        }
+
+        // Something already answers on 127.0.0.1:1443 (e.g. a separately started TgWsProxy).
+        public static bool TgProxyPortAnswers()
+        {
+            try
+            {
+                using (TcpClient c = new TcpClient(AddressFamily.InterNetwork))
+                {
+                    IAsyncResult ar = c.BeginConnect(IPAddress.Loopback, TgProxyPort, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(500)) return false;
+                    c.EndConnect(ar);
+                    return true;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        // ---------- Telegram Web in browsers: local CONNECT proxy + automatic PAC ----------
+
+        public const int TgWebPortDefault = 1444;
+        public static readonly string[] TgWebDomains = new string[] { "telegram.org", "t.me", "telegram.me", "telesco.pe" };
+        const string InetSettingsKey = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+        [System.Runtime.InteropServices.DllImport("wininet.dll", SetLastError = true)]
+        static extern bool InternetSetOption(IntPtr hInternet, int option, IntPtr buffer, int length);
+
+        public static int TgWebPort(Dictionary<string, string> ini)
+        {
+            string v;
+            int p;
+            if (ini != null && ini.TryGetValue("tgWebPort", out v) && int.TryParse(v, out p) && p > 1023 && p < 65536) return p;
+            return TgWebPortDefault;
+        }
+
+        public static string TgWebPacUrl(int port) { return "http://" + TgProxyHost + ":" + port + "/proxy.pac"; }
+
+        // Only these names (and their subdomains) may be tunnelled.
+        public static bool TgWebAllowed(string host)
+        {
+            if (string.IsNullOrEmpty(host)) return false;
+            string h = host.ToLowerInvariant();
+            if (!Regex.IsMatch(h, "^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")) return false;
+            foreach (string d in TgWebDomains)
+                if (h == d || h.EndsWith("." + d, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        public static string TgWebPacScript(int port)
+        {
+            StringBuilder names = new StringBuilder();
+            foreach (string d in TgWebDomains) names.Append(names.Length == 0 ? "" : ",").Append('"').Append(d).Append('"');
+            return "function FindProxyForURL(url, host) {\r\n" +
+                   "  host = host.toLowerCase();\r\n" +
+                   "  if (url.substring(0, 6) != \"https:\" && url.substring(0, 4) != \"wss:\") return \"DIRECT\";\r\n" +
+                   "  var d = [" + names + "];\r\n" +
+                   "  for (var i = 0; i < d.length; i++)\r\n" +
+                   "    if (host == d[i] || dnsDomainIs(host, \".\" + d[i])) return \"PROXY " + TgProxyHost + ":" + port + "; DIRECT\";\r\n" +
+                   "  return \"DIRECT\";\r\n" +
+                   "}\r\n";
+        }
+
+        static void InetNotify()
+        {
+            try
+            {
+                InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0); // INTERNET_OPTION_SETTINGS_CHANGED
+                InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0); // INTERNET_OPTION_REFRESH
+            }
+            catch (Exception) { }
+        }
+
+        // "set" = our PAC written now, "ours" = already ours (left from a crash), "foreign" = another proxy/PAC is configured, not touched.
+        public static string TgWebPacEnable(string url)
+        {
+            using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(InetSettingsKey))
+            {
+                if (k == null) return "foreign";
+                string pac = k.GetValue("AutoConfigURL") as string;
+                object en = k.GetValue("ProxyEnable");
+                bool proxyOn = false;
+                try { proxyOn = en != null && Convert.ToInt32(en) != 0; } catch (Exception) { }
+                if (!string.IsNullOrEmpty(pac)) return pac.Equals(url, StringComparison.OrdinalIgnoreCase) ? "ours" : "foreign";
+                if (proxyOn) return "foreign";
+                k.SetValue("AutoConfigURL", url, Microsoft.Win32.RegistryValueKind.String);
+            }
+            InetNotify();
+            return "set";
+        }
+
+        // Removes AutoConfigURL only if it is one of ours (http://127.0.0.1:<port>/proxy.pac). True if removed.
+        public static bool TgWebPacDisable()
+        {
+            bool removed = false;
+            using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(InetSettingsKey, true))
+            {
+                if (k == null) return false;
+                string pac = k.GetValue("AutoConfigURL") as string;
+                if (pac != null && Regex.IsMatch(pac.Trim(), "^http://127\\.0\\.0\\.1:[0-9]+/proxy\\.pac$", RegexOptions.IgnoreCase))
+                {
+                    k.DeleteValue("AutoConfigURL", false);
+                    removed = true;
+                }
+            }
+            if (removed) InetNotify();
+            return removed;
+        }
+
         // ---------- misc helpers ----------
 
         public static string LocalVersion()
@@ -1451,6 +1610,12 @@ namespace ZapretGUI
         ToolTip dnsTip;
         bool secureDnsBusy;
         ToolStripMenuItem trayDnsItem;
+        CheckBox tgCheck;
+        ToolStripMenuItem trayTgItem;
+        readonly object tgProxyLock = new object();
+        TgProxy tgProxy;            // built-in Telegram proxy while it runs
+        volatile bool tgWant;       // ini tgProxy: the proxy should run while the program runs
+        string tgSecret;            // 32 hex chars, ini tgSecret
         TextBox logBox;
         NotifyIcon tray;
         ContextMenuStrip trayMenu;
@@ -1495,8 +1660,17 @@ namespace ZapretGUI
             if (auto || resumeAfter)
                 BeginInvoke(new MethodInvoker(delegate { Start(); }));
             serviceTab.StartupRefresh();
-            // Остатки удалённых функций (VPN, Telegram-прокси): тихо, в фоне.
+            // Остатки удалённых функций (VPN, внешний tg-ws-proxy): тихо, в фоне. Затем встроенный Telegram-прокси: старый внешний мог держать порт 1443.
+#if PREVIEW
             ThreadPool.QueueUserWorkItem(delegate { try { Core.RemoveLegacyVpn(delegate(string s) { Log(s); }); } catch (Exception) { } });
+#else
+            string tgSec = TgSecret; // UI thread: may generate and save the secret
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { Core.RemoveLegacyVpn(delegate(string s) { Log(s); }); } catch (Exception) { }
+                try { TgProxyStart(tgSec); } catch (Exception ex) { Log("Telegram-прокси: " + ex.Message); }
+            });
+#endif
 #if !PREVIEW
             if (secureDnsCheck.Checked) SecureDnsRun(true, true);
 #endif
@@ -1685,6 +1859,139 @@ namespace ZapretGUI
         {
             if (IsDisposed || !IsHandleCreated) return;
             try { BeginInvoke(action); } catch (Exception) { }
+        }
+
+        // ---------- Telegram through the built-in proxy (TgProxy -> Cloudflare Worker) ----------
+        // Runs while the program runs (if enabled), independent of the bypass.
+
+        string TgSecret
+        {
+            get
+            {
+                if (!Core.IsTgSecret(tgSecret)) { tgSecret = Core.NewTgSecret(); SaveState(); }
+                return tgSecret;
+            }
+        }
+
+        // UI thread: the check box in the main window and the tray item.
+        void SetTgProxy(bool on)
+        {
+            tgWant = on;
+            if (tgCheck.Checked != on) tgCheck.Checked = on;
+            trayTgItem.Checked = on;
+            SaveState();
+            string secret = TgSecret;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { if (on) TgProxyStart(secret); else TgProxyStop(); }
+                catch (Exception ex) { Log("Telegram-прокси: " + ex.Message); }
+            });
+        }
+
+        // Any thread. Starts the proxy on 127.0.0.1:1443; a busy port is logged, not thrown.
+        void TgProxyStart(string secret)
+        {
+            lock (tgProxyLock)
+            {
+                if (!tgWant || exiting || tgProxy != null) return;
+                List<string> workers = Core.TgWorkers(Core.LoadIni());
+                string busy = null;
+                // A few tries: right after an update the previous ZapretGUI.exe may still hold the port.
+                for (int i = 0; i < 5; i++)
+                {
+                    if (i > 0) Thread.Sleep(1000);
+                    if (!tgWant || exiting) return;
+                    if (Core.TgProxyPortAnswers()) { busy = "порт " + Core.TgProxyPort + " уже занят другой программой"; continue; }
+                    TgProxy p = new TgProxy(Core.HexBytes(secret), Core.TgProxyPort, workers, Log);
+                    try { p.Start(); }
+                    catch (SocketException ex)
+                    {
+                        p.Stop();
+                        busy = ex.SocketErrorCode == SocketError.AddressAlreadyInUse || ex.SocketErrorCode == SocketError.AccessDenied
+                            ? "порт " + Core.TgProxyPort + " уже занят другой программой" : ex.Message;
+                        continue;
+                    }
+                    tgProxy = p;
+                    Log("Telegram-прокси запущен: " + Core.TgProxyHost + ":" + Core.TgProxyPort + ", через " + string.Join(", ", workers.ToArray()) + ".");
+                    TgWebStart(p);
+                    return;
+                }
+                Log("Telegram-прокси не запущен: " + busy + ". Если у вас отдельно запущен TgWsProxy, закройте его и снова включите «Telegram-прокси».");
+            }
+        }
+
+        // Under tgProxyLock. Browser part: the CONNECT proxy for Telegram Web and, if Windows has no proxy/PAC, our automatic PAC.
+        void TgWebStart(TgProxy p)
+        {
+            try
+            {
+                Dictionary<string, string> ini = Core.LoadIni();
+                int port = Core.TgWebPort(ini);
+                try { p.StartWeb(port); }
+                catch (SocketException ex)
+                {
+                    Log("Telegram Web: не удалось занять порт " + port + " (" + ex.Message + "), браузер не трогаю.");
+                    return;
+                }
+                Log("Telegram Web: прокси для браузера запущен на " + Core.TgProxyHost + ":" + port + ".");
+                string r = Core.TgWebPacEnable(Core.TgWebPacUrl(port));
+                if (r == "foreign")
+                {
+                    Log("Telegram Web: в Windows уже настроен другой прокси, браузер не трогаю.");
+                    return;
+                }
+                ini["tgWebPac"] = "1";
+                try { Core.SaveIni(ini); } catch (Exception) { }
+                Log(r == "set" ? "Telegram Web: в Windows включена автонастройка прокси (только для telegram.org, t.me)." : "Telegram Web: автонастройка прокси Windows уже была наша.");
+            }
+            catch (Exception ex) { Log("Telegram Web: " + ex.Message); }
+        }
+
+        // Removes our PAC from Windows settings (a foreign one is never touched).
+        void TgWebPacOff()
+        {
+            try
+            {
+                if (Core.TgWebPacDisable()) Log("Telegram Web: автонастройка прокси Windows убрана.");
+                Dictionary<string, string> ini = Core.LoadIni();
+                if (ini.Remove("tgWebPac")) Core.SaveIni(ini);
+            }
+            catch (Exception) { }
+        }
+
+        // Any thread. Closes the listener and every open connection.
+        void TgProxyStop()
+        {
+            lock (tgProxyLock)
+            {
+                TgProxy p = tgProxy;
+                tgProxy = null;
+                TgWebPacOff();
+                if (p == null) return;
+                p.Stop();
+                if (!exiting) Log("Telegram-прокси остановлен.");
+            }
+        }
+
+        // Adds the proxy to Telegram Desktop via the tg:// link; without a tg:// handler the link goes to the clipboard.
+        void ConnectTelegram()
+        {
+            if (!tgWant) SetTgProxy(true);
+            string link = Core.TgProxyLink(TgSecret);
+            try
+            {
+                Process.Start(link);
+                Log("Ссылка прокси открыта в Telegram. Нажмите в Telegram «Подключить».");
+            }
+            catch (Exception ex)
+            {
+                try { Clipboard.SetText(link); }
+                catch (Exception) { }
+                Log("Не удалось открыть ссылку tg:// (" + ex.Message + "). Ссылка скопирована в буфер обмена.");
+                MessageBox.Show(this, "Не удалось открыть Telegram по ссылке. Возможно, Telegram Desktop не установлен.\n\n" +
+                    "Ссылка скопирована в буфер обмена. Вставьте её в любой чат Telegram и нажмите на неё:\n" + link,
+                    "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         }
 
         protected override void SetVisibleCore(bool value)
@@ -1956,6 +2263,28 @@ ur.Margin = new Padding(0);            TableLayoutPanel top = NewStack();       
             dnsTip.AutoPopDelay = 30000;
             dnsTip.SetToolTip(secureDnsCheck, "Провайдер может подменять DNS-ответы (например, для youtube.com). Включает DNS через HTTPS 1.1.1.1 для всей Windows. При выключении прежние настройки DNS восстанавливаются.");
             CheckCard(t, secureDnsCheck, "Если YouTube не открывается с ошибкой DNS. Windows переключается на DNS через HTTPS (Cloudflare).");
+            tgCheck = NewCheck("Telegram-прокси");
+            tgCheck.Click += delegate { SetTgProxy(tgCheck.Checked); };
+            // compact card: check box and the button on one line, a short hint below (keeps the log tall)
+            TableLayoutPanel tgCard = NewCard(t);
+            FlowLayoutPanel tgRow = new FlowLayoutPanel();
+            tgRow.AutoSize = true;
+            tgRow.WrapContents = false;
+            tgRow.Anchor = AnchorStyles.Left;
+            tgRow.Margin = new Padding(0);
+            tgCheck.Margin = new Padding(0, 3, 0, 0);
+            tgCheck.Font = new Font("Segoe UI Semibold", 9f);
+            Button tgLink = new Button();
+            tgLink.AutoSize = true;
+            tgLink.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tgLink.Text = "Подключить Telegram";
+            tgLink.Padding = new Padding(6, 0, 6, 0);
+            tgLink.Margin = new Padding(16, 0, 0, 0);
+            tgLink.Click += delegate { ConnectTelegram(); };
+            tgRow.Controls.Add(tgCheck);
+            tgRow.Controls.Add(tgLink);
+            CardRow(tgCard, tgRow);
+            CardRow(tgCard, Hint("Telegram Desktop через встроенный прокси и Cloudflare.", CheckIndent));
 
             // 4. log (stays visible), then the toggle button and the centered status line
             Panel head = new Panel();
@@ -2038,6 +2367,10 @@ ur.Margin = new Padding(0);            TableLayoutPanel top = NewStack();       
                 int avail = outer.ClientSize.Height - top.Height - below;
                 int h = Math.Max(60, Math.Min(t.Height, avail));
                 if ((int)outer.RowStyles[1].Height != h) outer.RowStyles[1].Height = h;
+                // scroll bar only when the cards do not fit; otherwise reset any offset left by focus scrolling
+                bool need = t.Height > h;
+                if (!need && scroll.AutoScrollPosition != Point.Empty) scroll.AutoScrollPosition = Point.Empty;
+                if (scroll.AutoScroll != need) scroll.AutoScroll = need;
             };
             outer.SizeChanged += delegate { fit(); };
             outer.Layout += delegate { fit(); };
@@ -2101,6 +2434,10 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             trayDnsItem.CheckOnClick = true;
             trayDnsItem.Click += delegate { secureDnsCheck.Checked = trayDnsItem.Checked; SecureDnsRun(trayDnsItem.Checked, false); };
             trayMenu.Items.Add(trayDnsItem);
+            trayTgItem = new ToolStripMenuItem("Telegram-прокси");
+            trayTgItem.CheckOnClick = true;
+            trayTgItem.Click += delegate { SetTgProxy(trayTgItem.Checked); };
+            trayMenu.Items.Add(trayTgItem);
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add(exit);
 
@@ -2180,6 +2517,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         {
             SaveState();
             try { Stop(false); } catch (Exception) { }
+            try { TgProxyStop(); } catch (Exception) { }
             try { showEvent.Set(); } catch (Exception) { }
             tray.Visible = false;
             tray.Dispose();
@@ -2253,6 +2591,11 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             trayCheck.Checked = GetBool(ini, "closeToTray", true);
             secureDnsCheck.Checked = GetBool(ini, "secureDns", false);
             trayDnsItem.Checked = secureDnsCheck.Checked;
+            tgWant = GetBool(ini, "tgProxy", true);
+            tgCheck.Checked = tgWant;
+            trayTgItem.Checked = tgWant;
+            string sec;
+            if (ini.TryGetValue("tgSecret", out sec) && Core.IsTgSecret(sec)) tgSecret = sec;
             checkUpdates = GetBool(ini, "check_updates", true); // default on; replaces the old utils\check_updates.enabled flag
             updatesCheck.Checked = checkUpdates;
             try
@@ -2277,7 +2620,9 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 d["strategy"] = lastGood ?? "";
                 d["autoenable"] = autoEnableCheck.Checked ? "1" : "0";
                 d["closeToTray"] = trayCheck.Checked ? "1" : "0";
-                d.Remove("gamefilter"); d.Remove("tgEnabled"); d.Remove("tgSecret"); d.Remove("ytEnabled"); d.Remove("tgWebEnabled");
+                d.Remove("gamefilter"); d.Remove("tgEnabled"); d.Remove("ytEnabled"); d.Remove("tgWebEnabled");
+                d["tgProxy"] = tgWant ? "1" : "0";
+                if (Core.IsTgSecret(tgSecret)) d["tgSecret"] = tgSecret;
                 d["secureDns"] = secureDnsCheck.Checked ? "1" : "0";
                 d["wasRunning"] = IsRunning ? "1" : "0";
                 Core.SaveIni(d);
@@ -3993,6 +4338,9 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             try { Core.RemoveLegacyVpn(L); }
             catch (Exception ex) { L("Остатки VPN/TG: " + ex.Message); }
 
+            try { L(Core.TgWebPacDisable() ? "Автонастройка прокси Telegram Web убрана из Windows." : "Автонастройки прокси Telegram Web в Windows нет."); }
+            catch (Exception ex) { L("Автонастройка прокси Telegram Web: " + ex.Message); }
+
             try
             {
                 DnsResult r = SecureDns.Restore();
@@ -4208,6 +4556,1523 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         }
     }
 
+    // ---------- built-in Telegram proxy through a Cloudflare Worker ----------
+    // Telegram Desktop speaks obfuscated2 MTProto to 127.0.0.1:1443 (secret "dd..."). Each connection is decrypted,
+    // re-encrypted with a fresh relay init and sent over a WebSocket to the Cloudflare Worker
+    // (wss://<worker>/apiws?dst=<DC IP>&dc=<n>, see cfworker/worker.js), which relays raw TCP to the DC on port 443.
+    // Port of Flowseal/tg-ws-proxy (tg_ws_proxy.py, bridge.py, pool.py _CfWorkerPool, raw_websocket.py), worker path only:
+    // no direct kws WebSockets, no plain TCP fallback.
+
+    // WebSocket handshake answered with something other than 101.
+    sealed class WsHandshakeException : IOException
+    {
+        public readonly int Status;
+        public WsHandshakeException(int status, string message) : base(message) { Status = status; }
+    }
+
+    // AES-256-CTR with a 128-bit big-endian counter, built on AES-ECB.
+    sealed class AesCtr : IDisposable
+    {
+        readonly SymmetricAlgorithm aes;
+        readonly ICryptoTransform ecb;
+        readonly byte[] counter = new byte[16];
+        byte[] ks = new byte[0];
+        int ksPos;
+
+        public AesCtr(byte[] key, int keyOff, byte[] iv, int ivOff)
+        {
+            aes = new AesCryptoServiceProvider();
+            aes.Mode = CipherMode.ECB;
+            aes.Padding = PaddingMode.None;
+            byte[] k = new byte[32];
+            Buffer.BlockCopy(key, keyOff, k, 0, 32);
+            aes.Key = k;
+            ecb = aes.CreateEncryptor();
+            Buffer.BlockCopy(iv, ivOff, counter, 0, 16);
+        }
+
+        // XORs data in place with the key stream.
+        public void Apply(byte[] data, int off, int len)
+        {
+            int i = 0;
+            while (i < len)
+            {
+                if (ksPos >= ks.Length) Refill(len - i);
+                int n = Math.Min(len - i, ks.Length - ksPos);
+                for (int j = 0; j < n; j++) data[off + i + j] ^= ks[ksPos + j];
+                ksPos += n;
+                i += n;
+            }
+        }
+
+        void Refill(int need)
+        {
+            int blocks = Math.Max(1, Math.Min((need + 15) / 16, 4096));
+            byte[] ctrs = new byte[blocks * 16];
+            for (int b = 0; b < blocks; b++)
+            {
+                Buffer.BlockCopy(counter, 0, ctrs, b * 16, 16);
+                for (int c = 15; c >= 0; c--) { if (++counter[c] != 0) break; }
+            }
+            if (ks.Length != ctrs.Length) ks = new byte[ctrs.Length];
+            ecb.TransformBlock(ctrs, 0, ctrs.Length, ks, 0);
+            ksPos = 0;
+        }
+
+        public void Skip(int n) { Apply(new byte[n], 0, n); }
+
+        public void Dispose()
+        {
+            try { ecb.Dispose(); aes.Dispose(); } catch (Exception) { }
+        }
+    }
+
+    // Client WebSocket over TLS to host:443 (SNI and Host = host, certificate fully verified) (raw_websocket.py).
+    sealed class RawWs
+    {
+        const int OpCont = 0x0, OpBinary = 0x2, OpClose = 0x8, OpPing = 0x9, OpPong = 0xA;
+        const int MaxMessage = 16 * 1024 * 1024;
+        static readonly RandomNumberGenerator Rng = new RNGCryptoServiceProvider();
+
+        readonly TcpClient tcp;
+        readonly Stream s;
+        readonly object wlock = new object();
+        readonly MemoryStream frag = new MemoryStream();
+        public readonly DateTime Created = DateTime.UtcNow;
+        public readonly string Host;
+        volatile bool closed;
+
+        RawWs(TcpClient tcp, Stream s, string host) { this.tcp = tcp; this.s = s; Host = host; }
+
+        // Self-test benchmark only: a WebSocket over an already connected plain TCP socket.
+        public static RawWs ForBench(TcpClient tcp) { return new RawWs(tcp, tcp.GetStream(), "bench"); }
+
+        public bool Closed { get { return closed; } }
+
+        // Throws WsHandshakeException when the server answers, but not with 101; other exceptions for network/TLS errors.
+        [ThreadStatic] public static string LastTiming; // self-test: "dns/tcp/tls/ws" ms of the last Connect on this thread
+
+        public static RawWs Connect(string host, string path, int timeoutMs)
+        {
+            TcpClient tcp = new TcpClient(AddressFamily.InterNetwork);
+            Stopwatch sw = Stopwatch.StartNew();
+            long tDns = 0, tTcp = 0, tTls = 0;
+            try
+            {
+                IPAddress[] ips = Dns.GetHostAddresses(host);
+                tDns = sw.ElapsedMilliseconds;
+                IAsyncResult ar = tcp.BeginConnect(ips, 443, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) throw new TimeoutException("нет ответа за " + (timeoutMs / 1000) + " с");
+                tcp.EndConnect(ar);
+                tTcp = sw.ElapsedMilliseconds;
+                TgProxy.SetSockOpts(tcp);
+                tcp.ReceiveTimeout = timeoutMs;
+                tcp.SendTimeout = timeoutMs;
+                SslStream ssl = new SslStream(tcp.GetStream(), false);
+                ssl.AuthenticateAsClient(host, null, (SslProtocols)3072, false); // TLS 1.2
+                tTls = sw.ElapsedMilliseconds;
+
+                byte[] keyRaw = new byte[16];
+                Rng.GetBytes(keyRaw);
+                string req = "GET " + path + " HTTP/1.1\r\n" +
+                    "Host: " + host + "\r\n" +
+                    "Upgrade: websocket\r\n" +
+                    "Connection: Upgrade\r\n" +
+                    "Sec-WebSocket-Key: " + Convert.ToBase64String(keyRaw) + "\r\n" +
+                    "Sec-WebSocket-Version: 13\r\n" +
+                    "User-Agent: Mozilla/5.0\r\n\r\n";
+                byte[] rb = Encoding.ASCII.GetBytes(req);
+                ssl.Write(rb, 0, rb.Length);
+                ssl.Flush();
+
+                string first = null;
+                while (true)
+                {
+                    string line = ReadLine(ssl);
+                    if (line == null || line.Length == 0) break;
+                    if (first == null) first = line;
+                }
+                if (first == null) throw new IOException("WS: пустой ответ");
+                string[] parts = first.Split(new char[] { ' ' }, 3);
+                int status = 0;
+                if (parts.Length >= 2) int.TryParse(parts[1], out status);
+                LastTiming = tDns + "/" + (tTcp - tDns) + "/" + (tTls - tTcp) + "/" + (sw.ElapsedMilliseconds - tTls);
+                if (status != 101) throw new WsHandshakeException(status, "HTTP " + status);
+                tcp.ReceiveTimeout = 0;
+                tcp.SendTimeout = 0;
+                return new RawWs(tcp, ssl, host);
+            }
+            catch (Exception)
+            {
+                try { tcp.Close(); } catch (Exception) { }
+                throw;
+            }
+        }
+
+        // Connect with a hedge: if the first attempt has not finished in hedgeMs, a second one starts in parallel and
+        // the first to succeed wins (the other is closed). Cuts the rare multi-second TLS handshakes to Cloudflare.
+        // An HTTP answer (e.g. 403/429) from the first attempt is returned at once, without a second request.
+        public static RawWs ConnectHedged(string host, string path, int timeoutMs, int hedgeMs)
+        {
+            object lk = new object();
+            RawWs winner = null;
+            Exception lastEx = null;
+            int pending = 0;
+            bool finished = false;
+            ManualResetEvent done = new ManualResetEvent(false);
+            ThreadStart attempt = delegate
+            {
+                RawWs ws = null;
+                Exception err = null;
+                try { ws = Connect(host, path, timeoutMs); }
+                catch (Exception ex) { err = ex; }
+                lock (lk)
+                {
+                    pending--;
+                    if (ws != null)
+                    {
+                        if (winner == null && !finished) { winner = ws; done.Set(); }
+                        else ws.Close();
+                    }
+                    else
+                    {
+                        if (lastEx == null || err is WsHandshakeException) lastEx = err;
+                        if (pending == 0 && winner == null) done.Set();
+                    }
+                }
+            };
+            lock (lk) pending = 1;
+            StartThread(attempt);
+            if (!done.WaitOne(hedgeMs))
+            {
+                lock (lk)
+                {
+                    if (winner == null && pending > 0) { pending++; StartThread(attempt); }
+                }
+            }
+            done.WaitOne(timeoutMs * 2 + 1000);
+            lock (lk)
+            {
+                finished = true;
+                if (winner != null) return winner;
+                if (lastEx != null) throw lastEx;
+                throw new TimeoutException("нет ответа за " + (timeoutMs / 1000) + " с");
+            }
+        }
+
+        // Blocking network work runs on its own threads: the ThreadPool adds threads slowly under load.
+        public static void StartThread(ThreadStart f)
+        {
+            Thread t = new Thread(f);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        static string ReadLine(Stream st)
+        {
+            StringBuilder sb = new StringBuilder();
+            while (true)
+            {
+                int b = st.ReadByte();
+                if (b < 0) return sb.Length > 0 ? sb.ToString() : null;
+                if (b == '\n') return sb.ToString().TrimEnd('\r');
+                if (sb.Length > 8192) throw new IOException("WS: слишком длинный заголовок");
+                sb.Append((char)b);
+            }
+        }
+
+        static byte[] BuildFrame(int opcode, byte[] data, int off, int len)
+        {
+            int hl = 2 + (len < 126 ? 0 : (len < 65536 ? 2 : 8)) + 4;
+            byte[] f = new byte[hl + len];
+            f[0] = (byte)(0x80 | opcode);
+            int p = 2;
+            if (len < 126) f[1] = (byte)(0x80 | len);
+            else if (len < 65536) { f[1] = 0x80 | 126; f[2] = (byte)(len >> 8); f[3] = (byte)len; p = 4; }
+            else
+            {
+                f[1] = 0x80 | 127;
+                long l = len;
+                for (int i = 0; i < 8; i++) f[2 + i] = (byte)(l >> (56 - 8 * i));
+                p = 10;
+            }
+            byte[] mask = new byte[4];
+            Rng.GetBytes(mask);
+            Buffer.BlockCopy(mask, 0, f, p, 4);
+            p += 4;
+            for (int i = 0; i < len; i++) f[p + i] = (byte)(data[off + i] ^ mask[i & 3]);
+            return f;
+        }
+
+        void WriteRaw(byte[] f)
+        {
+            lock (wlock)
+            {
+                s.Write(f, 0, f.Length);
+                s.Flush();
+            }
+        }
+
+        public void Send(byte[] data)
+        {
+            if (closed) throw new IOException("WebSocket closed");
+            WriteRaw(BuildFrame(OpBinary, data, 0, data.Length));
+        }
+
+        public void SendBatch(List<byte[]> parts)
+        {
+            if (closed) throw new IOException("WebSocket closed");
+            if (parts.Count == 1) { Send(parts[0]); return; }
+            MemoryStream ms = new MemoryStream();
+            foreach (byte[] p in parts)
+            {
+                byte[] f = BuildFrame(OpBinary, p, 0, p.Length);
+                ms.Write(f, 0, f.Length);
+            }
+            WriteRaw(ms.ToArray());
+        }
+
+        void ReadExact(byte[] buf, int len)
+        {
+            int got = 0;
+            while (got < len)
+            {
+                int n = s.Read(buf, got, len - got);
+                if (n <= 0) throw new EndOfStreamException("WS: соединение закрыто");
+                got += n;
+            }
+        }
+
+        // Next complete message, or null when the server closed the WebSocket.
+        public byte[] Recv()
+        {
+            byte[] hdr = new byte[8];
+            while (!closed)
+            {
+                ReadExact(hdr, 2);
+                bool fin = (hdr[0] & 0x80) != 0;
+                int opcode = hdr[0] & 0x0F;
+                bool masked = (hdr[1] & 0x80) != 0;
+                long length = hdr[1] & 0x7F;
+                if (length == 126) { ReadExact(hdr, 2); length = (hdr[0] << 8) | hdr[1]; }
+                else if (length == 127)
+                {
+                    ReadExact(hdr, 8);
+                    length = 0;
+                    for (int i = 0; i < 8; i++) length = (length << 8) | hdr[i];
+                }
+                if (length > MaxMessage || length < 0) throw new IOException("WS: слишком большой кадр (" + length + ")");
+                byte[] mask = null;
+                if (masked) { mask = new byte[4]; ReadExact(mask, 4); }
+                byte[] payload = new byte[length];
+                ReadExact(payload, (int)length);
+                if (mask != null) for (int i = 0; i < payload.Length; i++) payload[i] ^= mask[i & 3];
+
+                if (opcode == OpClose)
+                {
+                    closed = true;
+                    try { WriteRaw(BuildFrame(OpClose, payload, 0, Math.Min(2, payload.Length))); } catch (Exception) { }
+                    return null;
+                }
+                if (opcode == OpPing)
+                {
+                    try { WriteRaw(BuildFrame(OpPong, payload, 0, payload.Length)); } catch (Exception) { }
+                    continue;
+                }
+                if (opcode == OpPong) continue;
+                if (opcode == OpCont || opcode == 0x1 || opcode == OpBinary)
+                {
+                    if (fin && frag.Length == 0) return payload;
+                    frag.Write(payload, 0, payload.Length);
+                    if (frag.Length > MaxMessage) throw new IOException("WS: слишком большое сообщение");
+                    if (!fin) continue;
+                    byte[] msg = frag.ToArray();
+                    frag.SetLength(0);
+                    return msg;
+                }
+            }
+            return null;
+        }
+
+        // Idle socket in the pool: too old, closed, or the server sent something / hung up.
+        public bool IsStale(DateTime now, double maxAgeSec)
+        {
+            if (closed || (now - Created).TotalSeconds >= maxAgeSec) return true;
+            try { return !tcp.Connected || tcp.Client.Poll(0, SelectMode.SelectRead); }
+            catch (Exception) { return true; }
+        }
+
+        public void Close()
+        {
+            if (!closed)
+            {
+                closed = true;
+                try { WriteRaw(BuildFrame(OpClose, new byte[0], 0, 0)); } catch (Exception) { }
+            }
+            try { tcp.Close(); } catch (Exception) { }
+        }
+    }
+
+    // Splits the re-encrypted client stream into MTProto transport packets, one WS frame each (bridge.py MsgSplitter).
+    sealed class MsgSplitter
+    {
+        readonly uint proto;
+        byte[] cbuf = new byte[0], pbuf = new byte[0];
+        int len;
+        bool disabled;
+
+        public MsgSplitter(uint proto) { this.proto = proto; }
+
+        public List<byte[]> Split(byte[] chunk, byte[] plain)
+        {
+            List<byte[]> parts = new List<byte[]>();
+            if (chunk.Length == 0) return parts;
+            if (disabled) { parts.Add(chunk); return parts; }
+            if (len + chunk.Length > cbuf.Length)
+            {
+                int cap = Math.Max(len + chunk.Length, cbuf.Length * 2);
+                Array.Resize(ref cbuf, cap);
+                Array.Resize(ref pbuf, cap);
+            }
+            Buffer.BlockCopy(chunk, 0, cbuf, len, chunk.Length);
+            Buffer.BlockCopy(plain, 0, pbuf, len, plain.Length);
+            len += chunk.Length;
+
+            int off = 0;
+            while (off < len)
+            {
+                int pl = NextPacketLen(off, len - off);
+                if (pl < 0) break;            // incomplete
+                if (pl == 0)                  // unknown framing: pass the rest through as is from now on
+                {
+                    parts.Add(Slice(off, len - off));
+                    off = len;
+                    disabled = true;
+                    break;
+                }
+                parts.Add(Slice(off, pl));
+                off += pl;
+            }
+            if (off > 0)
+            {
+                Buffer.BlockCopy(cbuf, off, cbuf, 0, len - off);
+                Buffer.BlockCopy(pbuf, off, pbuf, 0, len - off);
+                len -= off;
+            }
+            return parts;
+        }
+
+        public byte[] Flush()
+        {
+            if (len == 0) return null;
+            byte[] t = Slice(0, len);
+            len = 0;
+            return t;
+        }
+
+        byte[] Slice(int off, int n)
+        {
+            byte[] r = new byte[n];
+            Buffer.BlockCopy(cbuf, off, r, 0, n);
+            return r;
+        }
+
+        // -1 = need more data, 0 = cannot parse, otherwise the packet length.
+        int NextPacketLen(int off, int avail)
+        {
+            if (avail <= 0) return -1;
+            if (proto == TgProxy.ProtoAbridged)
+            {
+                int first = pbuf[off];
+                long payload;
+                int header;
+                if (first == 0x7F || first == 0xFF)
+                {
+                    if (avail < 4) return -1;
+                    payload = (pbuf[off + 1] | (pbuf[off + 2] << 8) | (pbuf[off + 3] << 16)) * 4L;
+                    header = 4;
+                }
+                else
+                {
+                    payload = (first & 0x7F) * 4L;
+                    header = 1;
+                }
+                if (payload <= 0) return 0;
+                long pl = header + payload;
+                if (pl > int.MaxValue) return 0;
+                return avail < pl ? -1 : (int)pl;
+            }
+            if (proto == TgProxy.ProtoIntermediate || proto == TgProxy.ProtoPadded)
+            {
+                if (avail < 4) return -1;
+                long payload = (uint)(pbuf[off] | (pbuf[off + 1] << 8) | (pbuf[off + 2] << 16) | (pbuf[off + 3] << 24)) & 0x7FFFFFFF;
+                if (payload <= 0) return 0;
+                long pl = 4 + payload;
+                if (pl > int.MaxValue) return 0;
+                return avail < pl ? -1 : (int)pl;
+            }
+            return 0;
+        }
+    }
+
+    sealed class TgProxy
+    {
+        public const uint ProtoAbridged = 0xEFEFEFEF, ProtoIntermediate = 0xEEEEEEEE, ProtoPadded = 0xDDDDDDDD;
+        const int HandshakeLen = 64, SkipLen = 8, PrekeyLen = 32, IvLen = 16, ProtoTagPos = 56, DcIdxPos = 60;
+        const int BufSize = 256 * 1024;
+        const int ConnectTimeoutMs = 10000;
+        const double PoolMaxAge = 90.0;      // pool.py _CfWorkerPool uses 100 s max age
+        const int PoolSize = 2;              // warm sockets per active DC: Telegram opens media connections in bursts
+        const int HedgeMs = 1500;            // a second parallel attempt if the worker has not answered by then
+        const double PoolActiveSec = 600.0;  // keep a warm socket only for DCs Telegram used in the last 10 minutes
+        const double WorkerCooldown = 60.0;  // a failing worker is skipped for a minute (only when there is another one)
+
+        // utils.py DC_DEFAULT_IPS; media DCs (negative index) use the same address. 203 = media CDN.
+        public static readonly Dictionary<int, string> DcIps = new Dictionary<int, string>
+        {
+            { 1, "149.154.175.50" }, { 2, "149.154.167.51" }, { 3, "149.154.175.100" },
+            { 4, "149.154.167.91" }, { 5, "149.154.171.5" }, { 203, "91.105.192.100" }
+        };
+        static readonly RandomNumberGenerator Rng = new RNGCryptoServiceProvider();
+
+        readonly byte[] secret;
+        readonly int wantPort;
+        readonly List<string> workers;
+        readonly Action<string> log;
+        TcpListener listener;
+        volatile bool stopping;
+        readonly ManualResetEvent stopEvt = new ManualResetEvent(false);
+        readonly object sync = new object();
+        readonly HashSet<TcpClient> clients = new HashSet<TcpClient>();
+        readonly HashSet<RawWs> sessions = new HashSet<RawWs>();
+
+        // pool and worker state, guarded by sync
+        readonly Dictionary<int, Queue<RawWs>> idle = new Dictionary<int, Queue<RawWs>>();
+        readonly HashSet<int> refilling = new HashSet<int>();
+        readonly Dictionary<int, int> refillFailures = new Dictionary<int, int>();
+        readonly Dictionary<int, DateTime> refillAfter = new Dictionary<int, DateTime>();
+        readonly Dictionary<int, DateTime> lastUse = new Dictionary<int, DateTime>();
+        readonly Dictionary<string, DateTime> pausedUntil = new Dictionary<string, DateTime>();
+        readonly Dictionary<string, DateTime> nextFailLog = new Dictionary<string, DateTime>();
+        string preferred; // the worker that answered last
+
+        // log throttling: first connection of each kind is logged, the rest goes into the minute summary
+        readonly HashSet<string> seenRoutes = new HashSet<string>();
+        int statConn, statWs, statFail, statBad;
+        int poolHits; // total, for the self-test
+        DateTime nextStats = DateTime.UtcNow.AddSeconds(60);
+
+        public int Port { get; private set; }
+        public int WebPort { get; private set; }
+        TcpListener webListener;
+
+        public TgProxy(byte[] secret, int port, List<string> workers, Action<string> log)
+        {
+            this.secret = secret;
+            this.wantPort = port;
+            this.workers = new List<string>(workers);
+            this.log = log;
+        }
+
+        void L(string msg) { try { log("TG-прокси: " + msg); } catch (Exception) { } }
+
+        public static void SetSockOpts(TcpClient c)
+        {
+            try { c.NoDelay = true; } catch (Exception) { }
+            try { c.ReceiveBufferSize = BufSize; c.SendBufferSize = BufSize; } catch (Exception) { }
+        }
+
+        static string DcTag(int dc, bool media) { return "DC" + dc + (media ? " медиа" : ""); }
+
+        public static string WorkerPath(string ip, int dc) { return "/apiws?dst=" + ip + "&dc=" + dc; }
+
+        // Throws SocketException (AddressAlreadyInUse) if the port is taken.
+        public void Start()
+        {
+            listener = new TcpListener(IPAddress.Loopback, wantPort);
+            listener.ExclusiveAddressUse = true;
+            listener.Server.NoDelay = true;
+            listener.Start(128);
+            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            Thread t = new Thread(AcceptLoop);
+            t.IsBackground = true;
+            t.Name = "tgproxy-accept";
+            t.Start();
+            Thread m = new Thread(Maintenance);
+            m.IsBackground = true;
+            m.Name = "tgproxy-pool";
+            m.Start();
+        }
+
+        public void Stop()
+        {
+            stopping = true;
+            stopEvt.Set();
+            try { if (listener != null) listener.Stop(); } catch (Exception) { }
+            try { if (webListener != null) webListener.Stop(); } catch (Exception) { }
+            List<TcpClient> cs;
+            List<RawWs> ws;
+            lock (sync)
+            {
+                cs = new List<TcpClient>(clients);
+                ws = new List<RawWs>(sessions);
+                foreach (Queue<RawWs> q in idle.Values) ws.AddRange(q);
+                clients.Clear();
+                sessions.Clear();
+                idle.Clear();
+            }
+            foreach (TcpClient c in cs) { try { c.Close(); } catch (Exception) { } }
+            foreach (RawWs w in ws) { try { w.Close(); } catch (Exception) { } }
+        }
+
+        void AcceptLoop()
+        {
+            while (!stopping)
+            {
+                TcpClient c;
+                try { c = listener.AcceptTcpClient(); }
+                catch (Exception ex)
+                {
+                    if (stopping) return;
+                    L("ошибка приёма соединения: " + ex.Message);
+                    Thread.Sleep(1000);
+                    continue;
+                }
+                lock (sync)
+                {
+                    if (stopping) { try { c.Close(); } catch (Exception) { } return; }
+                    clients.Add(c);
+                    statConn++;
+                }
+                Thread t = new Thread(delegate() { HandleClient(c); });
+                t.IsBackground = true;
+                t.Start();
+            }
+        }
+
+        // ---- worker connections ----
+
+        // Workers to try now: the last good one first, paused ones skipped.
+        List<string> AvailableWorkers()
+        {
+            List<string> r = new List<string>();
+            DateTime now = DateTime.UtcNow;
+            lock (sync)
+            {
+                if (preferred != null) r.Add(preferred);
+                foreach (string w in workers) if (!r.Contains(w)) r.Add(w);
+                r.RemoveAll(delegate(string w) { DateTime u; return pausedUntil.TryGetValue(w, out u) && now < u; });
+            }
+            return r;
+        }
+
+        // pool.py report_failure: 429 = the free plan's daily request limit, the worker is useless until 00:00 UTC.
+        void ReportFailure(string worker, Exception ex)
+        {
+            WsHandshakeException h = ex as WsHandshakeException;
+            DateTime now = DateTime.UtcNow;
+            DateTime until = DateTime.MinValue;
+            string why;
+            if (h != null && h.Status == 429)
+            {
+                until = now.Date.AddDays(1);
+                why = "исчерпан дневной лимит запросов Cloudflare, Telegram заработает после 03:00 по Москве";
+            }
+            else
+            {
+                why = h != null ? "ответ HTTP " + h.Status : ex.Message;
+                if (workers.Count > 1 && (h == null || h.Status >= 500)) until = now.AddSeconds(WorkerCooldown);
+            }
+            bool logIt;
+            lock (sync)
+            {
+                if (until > now) pausedUntil[worker] = until;
+                if (preferred == worker) preferred = null;
+                DateTime next;
+                logIt = stopping ? false : !(nextFailLog.TryGetValue(worker, out next) && now < next);
+                if (logIt) nextFailLog[worker] = now.AddSeconds(60);
+            }
+            if (logIt) L("нет связи с Cloudflare Worker " + worker + ": " + why + ".");
+        }
+
+        // A new WebSocket through the first worker that answers, or null.
+        RawWs ConnectWorker(int dc, string ip) { return ConnectWorkerPath(WorkerPath(ip, dc)); }
+
+        RawWs ConnectWorkerPath(string path)
+        {
+            foreach (string w in AvailableWorkers())
+            {
+                if (stopping) return null;
+                try
+                {
+                    RawWs ws = RawWs.ConnectHedged(w, path, ConnectTimeoutMs, HedgeMs);
+                    bool back;
+                    lock (sync)
+                    {
+                        back = nextFailLog.Remove(w);
+                        preferred = w;
+                    }
+                    if (back && !stopping) L("связь с Cloudflare Worker " + w + " восстановлена.");
+                    return ws;
+                }
+                catch (Exception ex) { ReportFailure(w, ex); }
+            }
+            return null;
+        }
+
+        // ---- pool (pool.py _CfWorkerPool, one idle socket per DC) ----
+
+        RawWs PoolGet(int dc)
+        {
+            DateTime now = DateTime.UtcNow;
+            List<RawWs> stale = new List<RawWs>();
+            RawWs hit = null;
+            lock (sync)
+            {
+                lastUse[dc] = now;
+                Queue<RawWs> q;
+                if (!idle.TryGetValue(dc, out q)) { q = new Queue<RawWs>(); idle[dc] = q; }
+                while (q.Count > 0)
+                {
+                    RawWs w = q.Dequeue();
+                    if (w.IsStale(now, PoolMaxAge)) { stale.Add(w); continue; }
+                    hit = w;
+                    poolHits++;
+                    break;
+                }
+            }
+            foreach (RawWs w in stale) w.Close();
+            ScheduleRefill(dc);
+            return hit;
+        }
+
+        void ScheduleRefill(int dc)
+        {
+            string ip;
+            if (stopping || !DcIps.TryGetValue(dc, out ip)) return;
+            DateTime now = DateTime.UtcNow;
+            lock (sync)
+            {
+                DateTime t;
+                if (refilling.Contains(dc) || (refillAfter.TryGetValue(dc, out t) && now < t)) return;
+                if (!lastUse.TryGetValue(dc, out t) || (now - t).TotalSeconds > PoolActiveSec) return;
+                Queue<RawWs> q;
+                if (!idle.TryGetValue(dc, out q)) { q = new Queue<RawWs>(); idle[dc] = q; }
+                if (q.Count >= PoolSize) return;
+                refilling.Add(dc);
+            }
+            RawWs.StartThread(delegate
+            {
+                // fill the bucket up to PoolSize, one connection at a time
+                while (true)
+                {
+                    RawWs ws = null;
+                    try { ws = ConnectWorker(dc, ip); } catch (Exception) { }
+                    lock (sync)
+                    {
+                        Queue<RawWs> q;
+                        bool more = false;
+                        if (ws != null)
+                        {
+                            if (stopping || !idle.TryGetValue(dc, out q)) { ws.Close(); ws = null; }
+                            else { q.Enqueue(ws); more = q.Count < PoolSize; }
+                            refillFailures.Remove(dc);
+                            refillAfter.Remove(dc);
+                        }
+                        else if (!stopping)
+                        {
+                            int f;
+                            refillFailures.TryGetValue(dc, out f);
+                            f++;
+                            refillFailures[dc] = f;
+                            refillAfter[dc] = DateTime.UtcNow.AddSeconds(Math.Min(Math.Pow(2, Math.Min(f - 1, 12)), 3600.0));
+                        }
+                        if (!more || stopping) { refilling.Remove(dc); return; }
+                    }
+                }
+            });
+        }
+
+        // Rotation loop: drops stale idle sockets, keeps active DCs warm, writes the minute summary.
+        void Maintenance()
+        {
+            while (!stopEvt.WaitOne(5000))
+            {
+                DateTime now = DateTime.UtcNow;
+                List<RawWs> stale = new List<RawWs>();
+                List<int> dcs;
+                lock (sync)
+                {
+                    foreach (Queue<RawWs> q in idle.Values)
+                    {
+                        int n = q.Count;
+                        for (int i = 0; i < n; i++)
+                        {
+                            RawWs w = q.Dequeue();
+                            if (w.IsStale(now, PoolMaxAge)) stale.Add(w); else q.Enqueue(w);
+                        }
+                    }
+                    dcs = new List<int>(lastUse.Keys);
+                }
+                foreach (RawWs w in stale) w.Close();
+                foreach (int dc in dcs) ScheduleRefill(dc);
+                if (now >= nextStats)
+                {
+                    nextStats = now.AddSeconds(60);
+                    int c, w2, f, b;
+                    lock (sync)
+                    {
+                        c = statConn; w2 = statWs; f = statFail; b = statBad;
+                        statConn = statWs = statFail = statBad = 0;
+                    }
+                    if (c > 0)
+                        L("за минуту соединений: " + c + " (через Worker " + w2 + (f > 0 ? ", без связи " + f : "") + (b > 0 ? ", неверный секрет " + b : "") + ").");
+                }
+            }
+        }
+
+        // ---- per-connection handling (tg_ws_proxy.py _handle_client) ----
+
+        static void ReadExact(Stream s, byte[] buf, int len)
+        {
+            int got = 0;
+            while (got < len)
+            {
+                int n = s.Read(buf, got, len - got);
+                if (n <= 0) throw new EndOfStreamException();
+                got += n;
+            }
+        }
+
+        static byte[] Sha256Of(byte[] a, int off, int len, byte[] b)
+        {
+            byte[] buf = new byte[len + b.Length];
+            Buffer.BlockCopy(a, off, buf, 0, len);
+            Buffer.BlockCopy(b, 0, buf, len, b.Length);
+            using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(buf);
+        }
+
+        static uint ReadU32(byte[] b, int off) { return (uint)(b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)); }
+
+        // Random 64-byte init that cannot be mistaken for another protocol (utils.py RESERVED_*).
+        public static byte[] RandomInit()
+        {
+            byte[] r = new byte[HandshakeLen];
+            while (true)
+            {
+                Rng.GetBytes(r);
+                if (r[0] == 0xEF) continue;
+                uint start = (uint)((r[0] << 24) | (r[1] << 16) | (r[2] << 8) | r[3]);
+                if (start == 0x48454144 || start == 0x504F5354 || start == 0x47455420 || start == 0xEEEEEEEE ||
+                    start == 0xDDDDDDDD || start == 0x16030102 || start == 0x4F505449) continue;
+                if (r[4] == 0 && r[5] == 0 && r[6] == 0 && r[7] == 0) continue;
+                return r;
+            }
+        }
+
+        // _generate_relay_init: plain obfuscated2 init (no secret) with the client's proto tag and DC index.
+        static byte[] RelayInit(byte[] protoTag, int dcIdx)
+        {
+            byte[] rnd = RandomInit();
+            byte[] enc = (byte[])rnd.Clone();
+            using (AesCtr c = new AesCtr(rnd, SkipLen, rnd, SkipLen + PrekeyLen)) c.Apply(enc, 0, HandshakeLen);
+            byte[] tail = new byte[8];
+            Buffer.BlockCopy(protoTag, 0, tail, 0, 4);
+            tail[4] = (byte)(dcIdx & 0xFF);
+            tail[5] = (byte)((dcIdx >> 8) & 0xFF);
+            byte[] r2 = new byte[2];
+            Rng.GetBytes(r2);
+            tail[6] = r2[0];
+            tail[7] = r2[1];
+            byte[] result = (byte[])rnd.Clone();
+            for (int i = 0; i < 8; i++) result[ProtoTagPos + i] = (byte)(tail[i] ^ enc[ProtoTagPos + i] ^ rnd[ProtoTagPos + i]);
+            return result;
+        }
+
+        sealed class Ctx
+        {
+            public AesCtr CltDec, CltEnc, TgEnc, TgDec;
+            public void Dispose() { CltDec.Dispose(); CltEnc.Dispose(); TgEnc.Dispose(); TgDec.Dispose(); }
+        }
+
+        // _build_crypto_ctx
+        Ctx BuildCtx(byte[] hs, byte[] relay)
+        {
+            Ctx x = new Ctx();
+            x.CltDec = new AesCtr(Sha256Of(hs, SkipLen, PrekeyLen, secret), 0, hs, SkipLen + PrekeyLen);
+            byte[] rev = new byte[PrekeyLen + IvLen];
+            for (int i = 0; i < rev.Length; i++) rev[i] = hs[SkipLen + PrekeyLen + IvLen - 1 - i];
+            x.CltEnc = new AesCtr(Sha256Of(rev, 0, PrekeyLen, secret), 0, rev, PrekeyLen);
+            x.CltDec.Skip(HandshakeLen);
+
+            x.TgEnc = new AesCtr(relay, SkipLen, relay, SkipLen + PrekeyLen);
+            byte[] rrev = new byte[PrekeyLen + IvLen];
+            for (int i = 0; i < rrev.Length; i++) rrev[i] = relay[SkipLen + PrekeyLen + IvLen - 1 - i];
+            x.TgDec = new AesCtr(rrev, 0, rrev, PrekeyLen);
+            x.TgEnc.Skip(HandshakeLen);
+            return x;
+        }
+
+        void LogRouteOnce(string route, string text)
+        {
+            bool first;
+            lock (sync) first = seenRoutes.Add(route);
+            if (first) L(text);
+        }
+
+        void HandleClient(TcpClient c)
+        {
+            Ctx ctx = null;
+            try
+            {
+                SetSockOpts(c);
+                NetworkStream cs = c.GetStream();
+                byte[] hs = new byte[HandshakeLen];
+                c.ReceiveTimeout = 10000;
+                ReadExact(cs, hs, HandshakeLen);
+                c.ReceiveTimeout = 0;
+
+                // _try_handshake
+                byte[] dec = (byte[])hs.Clone();
+                using (AesCtr d = new AesCtr(Sha256Of(hs, SkipLen, PrekeyLen, secret), 0, hs, SkipLen + PrekeyLen)) d.Apply(dec, 0, HandshakeLen);
+                uint tag = ReadU32(dec, ProtoTagPos);
+                if (tag != ProtoAbridged && tag != ProtoIntermediate && tag != ProtoPadded)
+                {
+                    bool first;
+                    lock (sync) { statBad++; first = seenRoutes.Add("bad"); }
+                    if (first) L("неверное рукопожатие (другой секрет или протокол). Удалите прокси в Telegram и подключите заново.");
+                    byte[] sink = new byte[4096];
+                    while (cs.Read(sink, 0, sink.Length) > 0) { }
+                    return;
+                }
+                short dcIdx = (short)(dec[DcIdxPos] | (dec[DcIdxPos + 1] << 8));
+                int dc = Math.Abs((int)dcIdx);
+                bool media = dcIdx < 0;
+                if (dc >= 10000)
+                {
+                    LogRouteOnce("test", "тестовые серверы Telegram через этот прокси не работают, соединение закрыто.");
+                    return;
+                }
+                string ip;
+                if (!DcIps.TryGetValue(dc, out ip))
+                {
+                    lock (sync) statFail++;
+                    LogRouteOnce("unknown|" + dc, "DC" + dc + ": неизвестный дата-центр, соединение закрыто.");
+                    return;
+                }
+                byte[] protoTag = new byte[4];
+                Buffer.BlockCopy(dec, ProtoTagPos, protoTag, 0, 4);
+
+                byte[] relay = RelayInit(protoTag, media ? -dc : dc);
+                ctx = BuildCtx(hs, relay);
+
+                RawWs ws = PoolGet(dc);
+                if (ws == null) ws = ConnectWorker(dc, ip);
+                if (ws == null)
+                {
+                    lock (sync) statFail++;
+                    LogRouteOnce("fail|" + dc + "|" + media, DcTag(dc, media) + ": нет связи с Telegram через Cloudflare Worker.");
+                    return;
+                }
+                lock (sync)
+                {
+                    statWs++;
+                    if (stopping) { ws.Close(); return; }
+                    sessions.Add(ws);
+                }
+                LogRouteOnce("ws|" + dc + "|" + media, DcTag(dc, media) + " -> " + ws.Host + ".");
+                try
+                {
+                    ws.Send(relay);
+                    BridgeWs(c, cs, ws, ctx, new MsgSplitter(tag));
+                }
+                finally
+                {
+                    lock (sync) sessions.Remove(ws);
+                    ws.Close();
+                }
+            }
+            catch (Exception) { } // client gone, timeouts, shutdown: not worth a log line each
+            finally
+            {
+                lock (sync) clients.Remove(c);
+                try { c.Close(); } catch (Exception) { }
+                if (ctx != null) ctx.Dispose();
+            }
+        }
+
+        // bridge_ws_reencrypt: client -> decrypt -> encrypt -> WS frames; WS -> decrypt -> encrypt -> client.
+        void BridgeWs(TcpClient c, NetworkStream cs, RawWs ws, Ctx ctx, MsgSplitter splitter)
+        {
+            Thread up = new Thread(delegate()
+            {
+                try
+                {
+                    byte[] buf = new byte[65536];
+                    while (true)
+                    {
+                        int n = cs.Read(buf, 0, buf.Length);
+                        if (n <= 0)
+                        {
+                            byte[] tail = splitter.Flush();
+                            if (tail != null) ws.Send(tail);
+                            break;
+                        }
+                        byte[] plain = new byte[n];
+                        Buffer.BlockCopy(buf, 0, plain, 0, n);
+                        ctx.CltDec.Apply(plain, 0, n);
+                        byte[] chunk = (byte[])plain.Clone();
+                        ctx.TgEnc.Apply(chunk, 0, n);
+                        List<byte[]> parts = splitter.Split(chunk, plain);
+                        if (parts.Count > 0) ws.SendBatch(parts);
+                    }
+                }
+                catch (Exception) { }
+                ws.Close();
+                try { c.Close(); } catch (Exception) { }
+            });
+            up.IsBackground = true;
+            up.Start();
+            try
+            {
+                while (true)
+                {
+                    byte[] data = ws.Recv();
+                    if (data == null) break;
+                    ctx.TgDec.Apply(data, 0, data.Length);
+                    ctx.CltEnc.Apply(data, 0, data.Length);
+                    cs.Write(data, 0, data.Length);
+                }
+            }
+            catch (Exception) { }
+            ws.Close();
+            try { c.Close(); } catch (Exception) { }
+            up.Join(5000);
+        }
+
+        // ---- Telegram Web: CONNECT proxy for browsers (127.0.0.1 only, Telegram names only, raw bytes through the worker) ----
+
+        // Throws SocketException (AddressAlreadyInUse) if the port is taken. Port 0 = any free port (self-test).
+        public void StartWeb(int port)
+        {
+            TcpListener l = new TcpListener(IPAddress.Loopback, port);
+            l.ExclusiveAddressUse = true;
+            l.Start(128);
+            webListener = l;
+            WebPort = ((IPEndPoint)l.LocalEndpoint).Port;
+            Thread t = new Thread(delegate() { WebAcceptLoop(l); });
+            t.IsBackground = true;
+            t.Name = "tgweb-accept";
+            t.Start();
+        }
+
+        void WebAcceptLoop(TcpListener l)
+        {
+            while (!stopping)
+            {
+                TcpClient c;
+                try { c = l.AcceptTcpClient(); }
+                catch (Exception ex)
+                {
+                    if (stopping) return;
+                    L("Web: ошибка приёма соединения: " + ex.Message);
+                    Thread.Sleep(1000);
+                    continue;
+                }
+                lock (sync)
+                {
+                    if (stopping) { try { c.Close(); } catch (Exception) { } return; }
+                    clients.Add(c);
+                }
+                Thread t = new Thread(delegate() { HandleWeb(c); });
+                t.IsBackground = true;
+                t.Start();
+            }
+        }
+
+        static void WebReply(Stream s, string status, string contentType, string body, bool head)
+        {
+            byte[] b = body == null ? new byte[0] : Encoding.UTF8.GetBytes(body);
+            StringBuilder h = new StringBuilder();
+            h.Append("HTTP/1.1 ").Append(status).Append("\r\n");
+            if (contentType != null) h.Append("Content-Type: ").Append(contentType).Append("\r\n");
+            h.Append("Cache-Control: no-cache\r\nContent-Length: ").Append(b.Length).Append("\r\nConnection: close\r\n\r\n");
+            byte[] hb = Encoding.ASCII.GetBytes(h.ToString());
+            s.Write(hb, 0, hb.Length);
+            if (!head && b.Length > 0) s.Write(b, 0, b.Length);
+            s.Flush();
+        }
+
+        static int HeaderEnd(byte[] buf, int len)
+        {
+            for (int i = 3; i < len; i++)
+                if (buf[i] == '\n' && buf[i - 1] == '\r' && buf[i - 2] == '\n' && buf[i - 3] == '\r') return i + 1;
+            return -1;
+        }
+
+        void HandleWeb(TcpClient c)
+        {
+            try
+            {
+                SetSockOpts(c);
+                NetworkStream cs = c.GetStream();
+                c.ReceiveTimeout = 10000;
+                byte[] buf = new byte[16384];
+                int len = 0, end = -1;
+                while (end < 0)
+                {
+                    if (len >= buf.Length) { WebReply(cs, "431 Request Header Fields Too Large", null, null, false); return; }
+                    int n = cs.Read(buf, len, buf.Length - len);
+                    if (n <= 0) return;
+                    len += n;
+                    end = HeaderEnd(buf, len);
+                }
+                c.ReceiveTimeout = 0;
+                string line = Encoding.ASCII.GetString(buf, 0, end).Split('\n')[0].Trim();
+                string[] parts = line.Split(' ');
+                if (parts.Length < 2) { WebReply(cs, "400 Bad Request", null, null, false); return; }
+                string method = parts[0].ToUpperInvariant(), target = parts[1];
+
+                if (method == "GET" || method == "HEAD")
+                {
+                    int q = target.IndexOf('?');
+                    string path = q >= 0 ? target.Substring(0, q) : target;
+                    if (path == "/proxy.pac" || path == "/wpad.dat")
+                        WebReply(cs, "200 OK", "application/x-ns-proxy-autoconfig", Core.TgWebPacScript(WebPort), method == "HEAD");
+                    else WebReply(cs, "404 Not Found", null, null, method == "HEAD");
+                    return;
+                }
+                if (method != "CONNECT") { WebReply(cs, "405 Method Not Allowed", null, null, false); return; }
+
+                int ci = target.LastIndexOf(':');
+                int port;
+                if (ci <= 0 || !int.TryParse(target.Substring(ci + 1), out port)) { WebReply(cs, "400 Bad Request", null, null, false); return; }
+                string host = target.Substring(0, ci).ToLowerInvariant();
+                if (port != 443 || !Core.TgWebAllowed(host))
+                {
+                    LogRouteOnce("webdeny|" + host + ":" + port, "Web: " + host + ":" + port + " отклонён (разрешены только имена Telegram, порт 443).");
+                    WebReply(cs, "403 Forbidden", null, null, false);
+                    return;
+                }
+
+                RawWs ws = ConnectWorkerPath("/apiws?dst=" + host);
+                if (ws == null)
+                {
+                    LogRouteOnce("webfail", "Web: нет связи с Telegram через Cloudflare Worker.");
+                    WebReply(cs, "502 Bad Gateway", null, null, false);
+                    return;
+                }
+                lock (sync)
+                {
+                    statWs++;
+                    if (stopping) { ws.Close(); return; }
+                    sessions.Add(ws);
+                }
+                LogRouteOnce("webws|" + host, "Web: " + host + " -> " + ws.Host + ".");
+                try
+                {
+                    byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection established\r\n\r\n");
+                    cs.Write(ok, 0, ok.Length);
+                    if (len > end)
+                    {
+                        byte[] extra = new byte[len - end];
+                        Buffer.BlockCopy(buf, end, extra, 0, extra.Length);
+                        ws.Send(extra);
+                    }
+                    BridgeRaw(c, cs, ws);
+                }
+                finally
+                {
+                    lock (sync) sessions.Remove(ws);
+                    ws.Close();
+                }
+            }
+            catch (Exception) { }
+            finally
+            {
+                lock (sync) clients.Remove(c);
+                try { c.Close(); } catch (Exception) { }
+            }
+        }
+
+        // Browser TLS is end to end with Telegram: the bytes are only carried, never decrypted.
+        void BridgeRaw(TcpClient c, NetworkStream cs, RawWs ws)
+        {
+            Thread up = new Thread(delegate()
+            {
+                try
+                {
+                    byte[] buf = new byte[65536];
+                    while (true)
+                    {
+                        int n = cs.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        byte[] chunk = new byte[n];
+                        Buffer.BlockCopy(buf, 0, chunk, 0, n);
+                        ws.Send(chunk);
+                    }
+                }
+                catch (Exception) { }
+                ws.Close();
+                try { c.Close(); } catch (Exception) { }
+            });
+            up.IsBackground = true;
+            up.Start();
+            try
+            {
+                while (true)
+                {
+                    byte[] data = ws.Recv();
+                    if (data == null) break;
+                    cs.Write(data, 0, data.Length);
+                }
+            }
+            catch (Exception) { }
+            ws.Close();
+            try { c.Close(); } catch (Exception) { }
+            up.Join(5000);
+        }
+
+        static string ReadHead(Stream s)
+        {
+            StringBuilder sb = new StringBuilder();
+            byte[] one = new byte[1];
+            while (sb.Length < 8192)
+            {
+                if (s.Read(one, 0, 1) <= 0) break;
+                sb.Append((char)one[0]);
+                int n = sb.Length;
+                if (n >= 4 && sb[n - 1] == '\n' && sb[n - 2] == '\r' && sb[n - 3] == '\n' && sb[n - 4] == '\r') break;
+            }
+            return sb.ToString();
+        }
+
+        static string HttpGetAll(int port, string path)
+        {
+            using (TcpClient c = new TcpClient())
+            {
+                c.Connect(IPAddress.Loopback, port);
+                c.ReceiveTimeout = 15000;
+                NetworkStream s = c.GetStream();
+                byte[] req = Encoding.ASCII.GetBytes("GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                s.Write(req, 0, req.Length);
+                MemoryStream ms = new MemoryStream();
+                byte[] b = new byte[4096];
+                int n;
+                while ((n = s.Read(b, 0, b.Length)) > 0) ms.Write(b, 0, n);
+                return Encoding.UTF8.GetString(ms.ToArray());
+            }
+        }
+
+        // Opens CONNECT to target on the web proxy; returns the first response line, leaves the stream for the caller.
+        static string WebConnect(NetworkStream s, string target)
+        {
+            byte[] req = Encoding.ASCII.GetBytes("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n");
+            s.Write(req, 0, req.Length);
+            return ReadHead(s).Split('\n')[0].Trim();
+        }
+
+        // Real browser path: PAC, a refused name, then CONNECT web.telegram.org:443 with a TLS handshake and GET / over it. Registry is not touched.
+        static bool WebSelfTest(TgProxy p, Action<string> outp)
+        {
+            bool ok = true;
+            Stopwatch sw = Stopwatch.StartNew();
+            try
+            {
+                p.StartWeb(0);
+                int port = p.WebPort;
+                outp("Web-прокси для браузера слушает 127.0.0.1:" + port);
+                string pac = HttpGetAll(port, "/proxy.pac");
+                if (pac.Contains("200 OK") && pac.Contains("application/x-ns-proxy-autoconfig") && pac.Contains("telegram.org") && pac.Contains("PROXY 127.0.0.1:" + port))
+                    outp("OK   PAC отдаётся и содержит telegram.org");
+                else { ok = false; outp("FAIL PAC не отдаётся или без telegram.org"); }
+
+                using (TcpClient c = new TcpClient())
+                {
+                    c.Connect(IPAddress.Loopback, port);
+                    c.ReceiveTimeout = 15000;
+                    string st = WebConnect(c.GetStream(), "example.com:443");
+                    if (st.Contains(" 403")) outp("OK   CONNECT example.com:443 отклонён (403)");
+                    else { ok = false; outp("FAIL CONNECT example.com:443 -> " + st + ", ожидался 403"); }
+                }
+
+                using (TcpClient c = new TcpClient())
+                {
+                    c.Connect(IPAddress.Loopback, port);
+                    c.ReceiveTimeout = 30000;
+                    c.SendTimeout = 30000;
+                    NetworkStream ns = c.GetStream();
+                    string st = WebConnect(ns, "web.telegram.org:443");
+                    if (!st.Contains(" 200")) { ok = false; outp("FAIL CONNECT web.telegram.org:443 -> " + st); }
+                    else
+                    {
+                        using (SslStream ssl = new SslStream(ns, false))
+                        {
+                            ssl.ReadTimeout = 30000;
+                            ssl.AuthenticateAsClient("web.telegram.org", null, System.Security.Authentication.SslProtocols.Tls12, false);
+                            byte[] req = Encoding.ASCII.GetBytes("GET / HTTP/1.1\r\nHost: web.telegram.org\r\nUser-Agent: ZapretGUI-selftest\r\nConnection: close\r\n\r\n");
+                            ssl.Write(req, 0, req.Length);
+                            string first = ReadHead(ssl).Split('\n')[0].Trim();
+                            if (first.StartsWith("HTTP/1.1 200") || first.StartsWith("HTTP/1.1 30") || first.StartsWith("HTTP/2 "))
+                                outp("OK   TLS через CONNECT до web.telegram.org: " + first + " за " + sw.ElapsedMilliseconds + " мс");
+                            else { ok = false; outp("FAIL TLS через CONNECT до web.telegram.org: ответ \"" + first + "\""); }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ok = false;
+                outp("FAIL Web-прокси: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            return ok;
+        }
+
+        // ---- ZapretGUI.exe --tgproxy-selftest ----
+
+        // 1) every worker opens a WebSocket to DC 1-5 (101), 2) the worker refuses dst=example.com (403),
+        // 3) end to end: the proxy on a free port with a random secret, a client like Telegram Desktop (obfuscated2,
+        // dd secret) sends req_pq_multi to each DC and expects resPQ. 0 = OK, 1 = FAIL.
+        // Local throughput of the proxy's own code: AES-CTR and WebSocket framing over loopback TCP (no network).
+        static void Bench(Action<string> outp)
+        {
+            const int Chunk = 64 * 1024, Total = 64 * 1024 * 1024;
+            byte[] key = new byte[64];
+            Rng.GetBytes(key);
+            byte[] buf = new byte[Chunk];
+            Stopwatch sw = Stopwatch.StartNew();
+            using (AesCtr a = new AesCtr(key, 0, key, 32))
+                for (int done = 0; done < Total; done += Chunk) a.Apply(buf, 0, Chunk);
+            outp("Скорость AES-CTR: " + Mbps(Total, sw) + " МБ/с");
+            // the same with small reads, as Telegram sends them
+            sw = Stopwatch.StartNew();
+            using (AesCtr a = new AesCtr(key, 0, key, 32))
+                for (int done = 0; done < Total / 8; done += 1024) a.Apply(buf, 0, 1024);
+            outp("Скорость AES-CTR кусками по 1 КБ: " + Mbps(Total / 8, sw) + " МБ/с");
+
+            TcpListener l = new TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            int port = ((IPEndPoint)l.LocalEndpoint).Port;
+            // download: the server sends unmasked binary frames, RawWs.Recv reads them
+            Thread srv = new Thread(delegate()
+            {
+                using (TcpClient sc = l.AcceptTcpClient())
+                {
+                    SetSockOpts(sc);
+                    NetworkStream ns = sc.GetStream();
+                    byte[] f = new byte[10 + Chunk]; // 64-bit length form, Chunk = 0x010000
+                    f[0] = 0x82; f[1] = 127; f[7] = 1;
+                    for (int done = 0; done < Total; done += Chunk) ns.Write(f, 0, f.Length);
+                    byte[] sink = new byte[Chunk];
+                    long got = 0;
+                    int n;
+                    while ((n = ns.Read(sink, 0, sink.Length)) > 0) got += n; // upload phase
+                }
+            });
+            srv.IsBackground = true;
+            srv.Start();
+            using (TcpClient c = new TcpClient())
+            {
+                c.Connect(IPAddress.Loopback, port);
+                SetSockOpts(c);
+                RawWs ws = ForBenchWs(c);
+                sw = Stopwatch.StartNew();
+                long recv = 0;
+                while (recv < Total) { byte[] m = ws.Recv(); if (m == null) break; recv += m.Length; }
+                outp("Скорость WebSocket (приём, loopback): " + Mbps(recv, sw) + " МБ/с");
+                sw = Stopwatch.StartNew();
+                byte[] part = new byte[16 * 1024];
+                for (int done = 0; done < Total / 2; done += part.Length) ws.Send(part);
+                outp("Скорость WebSocket (отправка кадрами по 16 КБ, loopback): " + Mbps(Total / 2, sw) + " МБ/с");
+                c.Close();
+            }
+            srv.Join(5000);
+            l.Stop();
+        }
+
+        static RawWs ForBenchWs(TcpClient c) { return RawWs.ForBench(c); }
+
+        static string Mbps(long bytes, Stopwatch sw)
+        {
+            double s = Math.Max(sw.Elapsed.TotalSeconds, 0.001);
+            return (bytes / 1048576.0 / s).ToString("0");
+        }
+
+        public static int SelfTest(List<string> workers, Action<string> outp)
+        {
+            int fails = 0;
+            try { Bench(outp); } catch (Exception ex) { outp("Замер скорости не удался: " + ex.Message); }
+            outp("Cloudflare Worker: " + string.Join(", ", workers.ToArray()));
+            foreach (string w in workers)
+            {
+                for (int dc = 1; dc <= 5; dc++)
+                {
+                    Stopwatch sw = Stopwatch.StartNew();
+                    try
+                    {
+                        RawWs ws = RawWs.Connect(w, WorkerPath(DcIps[dc], dc), ConnectTimeoutMs);
+                        ws.Close();
+                        outp("OK   " + w + " DC" + dc + " (" + DcIps[dc] + "): 101 за " + sw.ElapsedMilliseconds + " мс");
+                    }
+                    catch (Exception ex)
+                    {
+                        fails++;
+                        outp("FAIL " + w + " DC" + dc + " (" + DcIps[dc] + "): " + ex.GetType().Name + ": " + ex.Message);
+                    }
+                }
+                // connection setup time decides how fast Telegram opens new (media) connections
+                List<long> times = new List<long>();
+                List<string> parts = new List<string>();
+                for (int i = 0; i < 10; i++)
+                {
+                    Stopwatch sw = Stopwatch.StartNew();
+                    RawWs.LastTiming = null;
+                    try { RawWs.Connect(w, WorkerPath(DcIps[2], 2), ConnectTimeoutMs).Close(); times.Add(sw.ElapsedMilliseconds); }
+                    catch (Exception) { times.Add(-1); }
+                    parts.Add(RawWs.LastTiming ?? "ошибка");
+                }
+                times.Sort();
+                outp("Открытие WebSocket к DC2 (10 раз), мс: медиана " + times[5] + ", максимум " + times[9] + "; dns/tcp/tls/ws: " + string.Join(" ", parts.ToArray()));
+                times.Clear();
+                for (int i = 0; i < 10; i++)
+                {
+                    Stopwatch sw = Stopwatch.StartNew();
+                    try { RawWs.ConnectHedged(w, WorkerPath(DcIps[2], 2), ConnectTimeoutMs, HedgeMs).Close(); times.Add(sw.ElapsedMilliseconds); }
+                    catch (Exception) { times.Add(-1); }
+                }
+                times.Sort();
+                outp("То же с параллельной второй попыткой через " + HedgeMs + " мс: медиана " + times[5] + ", максимум " + times[9]);
+                try
+                {
+                    RawWs ws = RawWs.Connect(w, "/apiws?dst=example.com&dc=2", ConnectTimeoutMs);
+                    ws.Close();
+                    fails++;
+                    outp("FAIL " + w + ": dst=example.com не отклонён (101), Worker пропускает чужие адреса");
+                }
+                catch (WsHandshakeException ex)
+                {
+                    if (ex.Status == 403) outp("OK   " + w + ": dst=example.com отклонён (403)");
+                    else { fails++; outp("FAIL " + w + ": dst=example.com -> HTTP " + ex.Status + ", ожидался 403"); }
+                }
+                catch (Exception ex)
+                {
+                    fails++;
+                    outp("FAIL " + w + ": dst=example.com: " + ex.GetType().Name + ": " + ex.Message);
+                }
+            }
+
+            byte[] secret = new byte[16];
+            Rng.GetBytes(secret);
+            TgProxy p = new TgProxy(secret, 0, workers, outp);
+            try
+            {
+                p.Start();
+                outp("Прокси слушает 127.0.0.1:" + p.Port);
+                for (int dc = 1; dc <= 5; dc++)
+                    if (!EndToEnd(p.Port, secret, dc, outp)) fails++;
+                // the first DC2 connection left a warm socket in the pool: the next one must go through it
+                Thread.Sleep(3000);
+                int hits;
+                lock (p.sync) hits = p.poolHits;
+                if (!EndToEnd(p.Port, secret, 2, outp)) fails++;
+                lock (p.sync) hits = p.poolHits - hits;
+                if (hits > 0) outp("OK   повторное соединение с DC2 взято из пула");
+                else { fails++; outp("FAIL повторное соединение с DC2 не взято из пула"); }
+                if (!WebSelfTest(p, outp)) fails++;
+            }
+            catch (Exception ex)
+            {
+                fails++;
+                outp("FAIL прокси: " + ex.GetType().Name + ": " + ex.Message);
+            }
+            finally
+            {
+                p.Stop();
+            }
+            outp(fails == 0 ? "ИТОГ: OK" : "ИТОГ: FAIL, ошибок " + fails);
+            return fails == 0 ? 0 : 1;
+        }
+
+        static bool EndToEnd(int port, byte[] secret, int dc, Action<string> outp)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            try
+            {
+                using (TcpClient c = new TcpClient())
+                {
+                    c.Connect(IPAddress.Loopback, port);
+                    c.ReceiveTimeout = 30000;
+                    NetworkStream s = c.GetStream();
+
+                    byte[] hs = RandomInit();
+                    hs[56] = hs[57] = hs[58] = hs[59] = 0xDD; // padded intermediate
+                    hs[60] = (byte)dc; hs[61] = 0;
+                    using (AesCtr enc = new AesCtr(Sha256Of(hs, SkipLen, PrekeyLen, secret), 0, hs, SkipLen + PrekeyLen))
+                    {
+                        byte[] encHs = (byte[])hs.Clone();
+                        enc.Apply(encHs, 0, HandshakeLen);
+                        byte[] init = (byte[])hs.Clone();
+                        Buffer.BlockCopy(encHs, ProtoTagPos, init, ProtoTagPos, 8);
+                        byte[] rev = new byte[PrekeyLen + IvLen];
+                        for (int i = 0; i < rev.Length; i++) rev[i] = hs[SkipLen + PrekeyLen + IvLen - 1 - i];
+                        using (AesCtr dec = new AesCtr(Sha256Of(rev, 0, PrekeyLen, secret), 0, rev, PrekeyLen))
+                        {
+                            s.Write(init, 0, init.Length);
+
+                            // unencrypted message: auth_key_id 0, msg_id, length 20, req_pq_multi#be7e8ef1 nonce:int128
+                            byte[] msg = new byte[40];
+                            TimeSpan now = DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                            long msgId = ((long)now.TotalSeconds << 32) | ((long)((now.TotalSeconds % 1) * 4294967296.0) & 0xFFFFFFFC);
+                            for (int i = 0; i < 8; i++) msg[8 + i] = (byte)(msgId >> (8 * i));
+                            msg[16] = 20;
+                            uint ctor = 0xbe7e8ef1;
+                            for (int i = 0; i < 4; i++) msg[20 + i] = (byte)(ctor >> (8 * i));
+                            byte[] nonce = new byte[16];
+                            Rng.GetBytes(nonce);
+                            Buffer.BlockCopy(nonce, 0, msg, 24, 16);
+                            byte[] padB = new byte[1];
+                            Rng.GetBytes(padB);
+                            int pad = padB[0] % 16;
+                            int plen = msg.Length + pad;
+                            byte[] pkt = new byte[4 + plen];
+                            for (int i = 0; i < 4; i++) pkt[i] = (byte)(plen >> (8 * i));
+                            Buffer.BlockCopy(msg, 0, pkt, 4, msg.Length);
+                            if (pad > 0) { byte[] pd = new byte[pad]; Rng.GetBytes(pd); Buffer.BlockCopy(pd, 0, pkt, 4 + msg.Length, pad); }
+                            enc.Apply(pkt, 0, pkt.Length);
+                            s.Write(pkt, 0, pkt.Length);
+
+                            byte[] lb = new byte[4];
+                            ReadExact(s, lb, 4);
+                            dec.Apply(lb, 0, 4);
+                            int rlen = (int)(ReadU32(lb, 0) & 0x7FFFFFFF);
+                            if (rlen < 24 || rlen > 65536) throw new IOException("неожиданная длина ответа " + rlen);
+                            byte[] resp = new byte[rlen];
+                            ReadExact(s, resp, rlen);
+                            dec.Apply(resp, 0, rlen);
+                            uint rc = ReadU32(resp, 20);
+                            bool authZero = true;
+                            for (int i = 0; i < 8; i++) if (resp[i] != 0) authZero = false;
+                            bool nonceOk = true;
+                            for (int i = 0; i < 16 && 24 + i < rlen; i++) if (resp[24 + i] != nonce[i]) nonceOk = false;
+                            if (authZero && rc == 0x05162463 && nonceOk)
+                            {
+                                outp("OK   через прокси: resPQ от DC" + dc + " за " + sw.ElapsedMilliseconds + " мс (" + rlen + " байт)");
+                                return true;
+                            }
+                            outp("FAIL через прокси DC" + dc + ": ответ не resPQ (конструктор 0x" + rc.ToString("x8") + ", nonce " + (nonceOk ? "совпал" : "не совпал") + ")");
+                            return false;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                outp("FAIL через прокси DC" + dc + ": " + ex.GetType().Name + ": " + ex.Message + " (" + sw.ElapsedMilliseconds + " мс)");
+                return false;
+            }
+        }
+    }
+
     static class Program
     {
         // Hidden self-check: parses every general*.bat in Core.Root (--root <dir> overrides it) and writes
@@ -4240,6 +6105,8 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 if (a == "--parse-check") return ParseCheck();
             foreach (string a in argv)
                 if (a == "--cleanup") return CleanupMode.Run();
+            foreach (string a in argv)
+                if (a == "--tgproxy-selftest") return TgSelfTestMain();
             for (int i = 0; i + 1 < argv.Length; i++)
                 if (argv[i] == "--icon-preview") return AppIcons.Preview(argv[i + 1]);
                 else if (argv[i] == "--write-ico") return AppIcons.WriteIco(argv[i + 1]);
@@ -4304,5 +6171,35 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         }
 
         const string MutexNameStatic = "ZapretGUI_SingleInstance_Mutex";
+
+        [DllImport("kernel32.dll")]
+        static extern bool AttachConsole(int pid);
+
+        [DllImport("kernel32.dll")]
+        static extern IntPtr GetStdHandle(int n);
+
+        // Hidden --tgproxy-selftest: checks the Cloudflare Worker and the built-in Telegram proxy end to end.
+        // Prints to stdout and tgproxy-selftest.txt next to the exe, exit code 0 = OK, 1 = FAIL. Changes nothing on the system.
+        static int TgSelfTestMain()
+        {
+            IntPtr h = GetStdHandle(-11);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) AttachConsole(-1); // started from cmd without redirection
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch (Exception) { }
+            StringBuilder o = new StringBuilder();
+            object sync = new object();
+            int rc = TgProxy.SelfTest(Core.TgWorkers(Core.LoadIni()), delegate(string m)
+            {
+                string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + m;
+                lock (sync)
+                {
+                    o.AppendLine(line);
+                    try { Console.WriteLine(line); } catch (Exception) { }
+                }
+            });
+            try { Console.Out.Flush(); } catch (Exception) { }
+            try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tgproxy-selftest.txt"), o.ToString(), new UTF8Encoding(false)); }
+            catch (Exception) { }
+            return rc;
+        }
     }
 }

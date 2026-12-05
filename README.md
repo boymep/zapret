@@ -10,8 +10,8 @@ Upstream-проект [flowseal/zapret-discord-youtube](https://github.com/Flows
 
 ## Что добавляет этот форк
 
-- **ZapretGUI** - приложение в системном трее: включение и выключение в один клик, выбор стратегии, переключатель игрового фильтра, автозапуск.
-- Telegram через AmneziaWG с регистрацией Cloudflare WARP для каждого пользователя отдельно.
+- **ZapretGUI** - приложение в системном трее: включение и выключение в один клик, автоматический подбор стратегии, автозапуск.
+- Telegram Desktop через встроенный прокси: ZapretGUI сам поднимает MTProto-прокси на `127.0.0.1:1443` и ведёт трафик через Cloudflare Worker. В Telegram достаточно один раз нажать «Подключить Telegram».
 - Встроенное обновление из релизов этого репозитория с проверкой SHA256.
 - Релизы выпускаются вручную после просмотра изменений upstream.
 - YouTube QUIC (UDP 443) обрабатывается во всех стратегиях (в оригинале только TCP): отдельное правило для `list-google.txt`.
@@ -45,7 +45,8 @@ Upstream-проект [flowseal/zapret-discord-youtube](https://github.com/Flows
 
 ## Использование
 
-- В ZapretGUI выберите стратегию и включите обход из меню в трее. Если одна стратегия не работает, попробуйте другую.
+- В ZapretGUI нажмите «ВКЛЮЧИТЬ» (или «Включить обход» в меню трея). Стратегию программа подбирает сама: проверяет YouTube и Discord и оставляет первую рабочую.
+- Telegram: на главной вкладке нажмите «Подключить Telegram», в Telegram Desktop подтвердите «Подключить». Прокси работает, пока запущен ZapretGUI, даже при выключенном обходе. Выключить его можно галочкой «Telegram-прокси» на главной вкладке или в меню трея.
 - Старый способ тоже работает: `general*.bat` - ручной запуск выбранной стратегии (удобно для проверки), `service.bat` - установка в автозапуск, статус, диагностика, тесты; `unlocker.bat` - полная остановка всех компонентов перед удалением папки.
 - Меню `service.bat`: Install/Remove Services, Check Status, **Game Filter** (обход для UDP/TCP на портах выше 1023; после переключения перезапустите стратегию), **IPSet Filter** (`none` / `loaded` / `any`), Auto-Update Check, Update IPSet List, Update Hosts File, Run Diagnostics, Run Tests.
 - Свои адреса добавляйте в файлы `lists`: `list-general-user.txt` (домены), `list-exclude-user.txt` (исключения доменов), `ipset-exclude-user.txt` (исключения IP). Файлы `*-user.txt` создаются при первом запуске.
@@ -54,7 +55,7 @@ Upstream-проект [flowseal/zapret-discord-youtube](https://github.com/Flows
 ## Удаление
 
 1. Запустите `unlocker.bat` (при необходимости он сам запросит права администратора и спросит подтверждение; ключ `/y` - без вопросов).
-2. Скрипт закроет ZapretGUI и `winws`, остановит и удалит службы `zapret` и `WinDivert`, VPN-туннель `zapret-tg`, задачу автозапуска `ZapretGUI` и вернёт прежний DNS, если был включён «Защищённый DNS». Файлы он не удаляет.
+2. Скрипт закроет ZapretGUI и `winws`, остановит и удалит службы `zapret` и `WinDivert`, остатки старых версий (VPN-туннель `zapret-tg`, внешний tg-ws-proxy), задачу автозапуска `ZapretGUI` и вернёт прежний DNS, если был включён «Защищённый DNS». Файлы он не удаляет.
 3. Когда появится сообщение «Готово: папку можно удалить», удалите папку. Если какие-то файлы остались заняты, перезагрузите компьютер и удалите папку после перезагрузки.
 
 ## Обновления
@@ -66,8 +67,19 @@ ZapretGUI проверяет новые версии в [Releases](https://githu
 1. Влейте изменения upstream (`flowseal/zapret-discord-youtube`) и просмотрите их.
 2. Обновите версию в `.service/version.txt` и в `set "LOCAL_VERSION=..."` в `service.bat` (значения должны совпадать).
 3. По желанию добавьте текст в `.github/RELEASE_NOTES.md` - он попадёт в описание релиза.
-4. Запустите workflow **Release** (Actions - Release - Run workflow). Он проверит версию, соберёт `ZapretGUI.exe`, упакует `zapret-<версия>.zip` и `.sha256` и создаст релиз `v<версия>`. Файл `gui/warp.conf` в репозитории быть не должен.
+4. Запустите workflow **Release** (Actions - Release - Run workflow). Он проверит версию, соберёт `ZapretGUI.exe`, упакует `zapret-<версия>.zip` и `.sha256` и создаст релиз `v<версия>`.
 5. При слиянии изменений стратегий из upstream сохраняйте добавленное правило `--filter-udp=443 --hostlist="%LISTS%list-google.txt"` (UDP 443 для YouTube) в каждом `general*.bat`: в upstream его нет.
+
+### Cloudflare Worker для Telegram
+
+Встроенный прокси ZapretGUI ходит к Telegram через Worker из папки `cfworker/`. По умолчанию это `edge-link-relay.boymep.workers.dev`.
+
+- Как устроено: прокси открывает WebSocket `wss://<worker>/apiws?dst=<IP дата-центра>&dc=<номер>`, Worker соединяется с этим IP по TCP 443 и пересылает байты в обе стороны. Адрес назначения ограничен подсетями Telegram, на остальные Worker отвечает 403.
+- Деплой: `cd cfworker`, затем `npx wrangler login` (один раз) и `npx wrangler deploy`. Имя Worker задано в `cfworker/wrangler.toml`.
+- Проверка: `ZapretGUI.exe --tgproxy-selftest`. Программа открывает WebSocket к DC 1-5, проверяет отказ для `dst=example.com` и шлёт запрос к каждому DC через сам прокси. Результат пишется в консоль и в `tgproxy-selftest.txt` рядом с программой. Код выхода 0 - всё работает, 1 - есть ошибки. Exe требует прав администратора.
+- Свой Worker: в `ZapretGUI.ini` добавьте строку `tgWorker=<домен>`. Можно указать несколько доменов через запятую, программа пробует их по порядку. В интерфейсе этой настройки нет.
+- Telegram Web в браузере: ZapretGUI поднимает ещё CONNECT-прокси `127.0.0.1:1444` и прописывает в Windows автонастройку (PAC) `http://127.0.0.1:1444/proxy.pac`, подробности в [README_GUI.md](./README_GUI.md#telegram-web-в-браузере). Для него Worker пропускает и `dst=<имя>`: `telegram.org`, `t.me`, `telegram.me`, `telesco.pe` и их поддомены. После обновления `cfworker/worker.js` выполните `npx wrangler deploy`: пока Worker не обновлён, `t.me` и `telegram.me` получают 403 (`telegram.org` работает и со старым). Firefox: включите «Использовать системные настройки прокси». `--tgproxy-selftest` проверяет и этот путь (PAC, отказ для example.com, TLS до web.telegram.org), реестр при этом не меняется.
+- Лимит: бесплатный план Cloudflare даёт 100 000 запросов в сутки на аккаунт, каждое соединение Telegram - один запрос. При исчерпании Worker отвечает 429, а в журнале ZapretGUI появляется сообщение. Лимит сбрасывается в 03:00 по Москве.
 
 ## Частые проблемы
 
@@ -75,6 +87,7 @@ ZapretGUI проверяет новые версии в [Releases](https://githu
 - **Ни одна стратегия не подходит:** попробуйте остальные `general*.bat`, включите Secure DNS, проверьте `IPSet Filter` (`none`) и `Game Filter`.
 - **DNS_PROBE_FINISHED_NXDOMAIN для youtube.com:** провайдер подменяет DNS-ответы; включите «Защищённый DNS» в ZapretGUI.
 - **Не работает игра или приложение:** отключите `Game Filter` и поставьте `IPSet Filter` в `none`; для игр обновите ipset и включите `Game Filter`.
+- **Telegram не подключается:** проверьте, что отмечена галочка «Telegram-прокси», и посмотрите журнал ZapretGUI. Сообщение «порт 1443 уже занят» значит, что запущен другой прокси (например, отдельный TgWsProxy): закройте его. Если прокси в Telegram добавлен давно, удалите его в настройках Telegram и нажмите «Подключить Telegram» снова.
 - **Антивирус удаляет файлы WinDivert:** добавьте папку в исключения (см. раздел "Безопасность").
 - **Античит ругается на WinDivert:** отключите обход на время игры.
 - **Другое:** создайте [issue](https://github.com/boymep/zapret/issues).

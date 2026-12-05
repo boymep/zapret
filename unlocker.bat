@@ -53,6 +53,15 @@ call :remove_service WinDivert14
 
 echo [4/5] Удаление задачи автозапуска...
 schtasks /Delete /TN "ZapretGUI" /F >nul 2>&1
+rem Автонастройка прокси Telegram Web: убираем AutoConfigURL, только если он наш (http://127.0.0.1:<порт>/proxy.pac).
+set "UL_PAC="
+for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v AutoConfigURL 2^>nul ^| findstr /I "AutoConfigURL"') do set "UL_PAC=%%B"
+if defined UL_PAC (
+    echo !UL_PAC!| findstr /I /R /C:"^http://127\.0\.0\.1:[0-9][0-9]*/proxy\.pac$" >nul && (
+        reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v AutoConfigURL /f >nul 2>&1
+        echo Автонастройка прокси Telegram Web убрана из Windows.
+    )
+)
 
 echo [5/5] Проверка блокировок файлов...
 timeout /t 2 /nobreak >nul

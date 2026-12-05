@@ -58,3 +58,6 @@ localizeapi.com
 klipy.com
 live-video.net
 googlevideo.com
+workers.dev
+cloudflare.dev
+cloudflare.com
