@@ -2305,7 +2305,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             string name = current != null ? current.Display : "";
             string status;
             if (sel) status = selectText ?? "Подбор стратегии…";
-            else if (on) status = "Обход включён — стратегия " + name + (selectFailed ? " (ни одна стратегия не прошла проверку)" : "");
+            else if (on) status = "Обход включён — стратегия " + name;
             else status = "Обход выключен";
             statusLabel.Text = status;
             statusDot.ForeColor = sel ? Color.FromArgb(205, 140, 0) : (on ? Color.FromArgb(46, 160, 70) : Color.FromArgb(150, 150, 150));
@@ -2313,7 +2313,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             Icon ic = on ? iconOn : iconOff;
             Icon = ic;
             tray.Icon = on ? trayOn : trayOff;
-            string tip = sel ? status : (on ? "Обход: включён" + (selectFailed ? " (проверка не пройдена)" : "") : "Обход: выключен");
+            string tip = sel ? status : (on ? "Обход: включён" : "Обход: выключен");
             if (tip.Length > 63) tip = tip.Substring(0, 63); // NotifyIcon.Text limit
             tray.Text = tip;
             trayToggleItem.Text = sel ? "Отменить подбор стратегии" : (on ? "Выключить обход" : "Включить обход");
@@ -2640,7 +2640,6 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                     if (verified) lastGood = s.FileName;
                 }
                 if (message != null) Log(message);
-                if (s != null && failed) Balloon("Ни одна стратегия не прошла проверку. Запущена " + s.Display + ", подробности в журнале.");
                 if (s == null && failed) Balloon("Не удалось включить обход, подробности в журнале.");
                 if (s != null && !IsRunning)
                 {
