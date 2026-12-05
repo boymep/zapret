@@ -1370,12 +1370,70 @@ namespace ZapretGUI
             new string[] { "googlevideo", "https://redirector.googlevideo.com" },
             new string[] { "Discord", "https://discord.com" },
         };
-        const string CurlBaseArgs = "-I -s -o NUL --connect-timeout 2 -m 4 ";
+        const string CurlBaseArgs = "-I -sS -o NUL --connect-timeout 2 -m 4 ";
 
         // winws and the auto-selection state are guarded by winwsLock.
         // selectGen is the cancellation token: Stop() bumps it, a worker with an old generation does nothing more.
         readonly object winwsLock = new object();
         bool selecting;
+        const int ReadyWaitMs = 5000;
+
+        // Output of one winws launch: readiness marker and the last lines (for crash diagnostics).
+        sealed class WinwsOut
+        {
+            public readonly ManualResetEvent Ready = new ManualResetEvent(false);
+            readonly Queue<string> tail = new Queue<string>();
+            public void Add(string line)
+            {
+                lock (tail) { tail.Enqueue(line); while (tail.Count > 5) tail.Dequeue(); }
+            }
+            public string[] Tail() { lock (tail) { return tail.ToArray(); } }
+        }
+
+        // ---------- log file ----------
+
+        static readonly object logFileLock = new object();
+        static string logFilePath;
+
+        // Rotates a log over 1 MB and writes the date header. Never throws.
+        static void InitLogFile()
+        {
+            try
+            {
+                lock (logFileLock)
+                {
+                    logFilePath = Path.Combine(Core.Root, "ZapretGUI.log");
+                    FileInfo fi = new FileInfo(logFilePath);
+                    if (fi.Exists && fi.Length > 1024 * 1024)
+                    {
+                        string old = logFilePath + ".1";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(logFilePath, old);
+                    }
+                }
+                WriteLogFile("==== " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + ", версия " + Core.LocalVersion() + " ====");
+            }
+            catch (Exception) { }
+        }
+
+        static void WriteLogFile(string text)
+        {
+            try
+            {
+                lock (logFileLock)
+                {
+                    if (logFilePath == null) return;
+                    File.AppendAllText(logFilePath, text + "\r\n", new UTF8Encoding(true));
+                }
+            }
+            catch (Exception) { }
+        }
+
+        // Writes to the log file only (not shown in the window).
+        static void LogFileOnly(string msg)
+        {
+            WriteLogFile("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg);
+        }
         int selectGen;
         string selectText;      // status text while selecting
         bool selectFailed;      // no strategy passed the check; the best one is running
@@ -1418,6 +1476,7 @@ namespace ZapretGUI
             allowVisible = !tray;
             this.afterUpdate = afterUpdate;
             resumeAfter = resume;
+            InitLogFile();
             BuildUi();
             BuildTray();
             IntPtr h = Handle; // make sure the handle exists so logging works before the window is shown
@@ -2288,7 +2347,9 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
 
         public void Log(string msg)
         {
-            string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg + "\r\n";
+            string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg;
+            WriteLogFile(line);
+            line += "\r\n";
             if (IsDisposed || !IsHandleCreated) return;
             if (InvokeRequired)
             {
@@ -2408,11 +2469,14 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                     string text = "Подбор стратегии… (" + (i + 1) + "/" + order.Count + ": " + s.Display + ")";
                     UiPost(delegate { if (selecting && gen == selectGen) { selectText = text; UpdateUi(); } });
 
-                    Process p = LaunchWinws(gen, s);
+                    WinwsOut wo = new WinwsOut();
+                    Process p = LaunchWinws(gen, s, wo);
                     if (p == null) continue;
-                    if (p.WaitForExit(1000))
+                    if (!WaitReady(gen, p, wo))
                     {
+                        if (!SelectAlive(gen)) return;
                         Log("Стратегия " + s.Display + ": winws2.exe сразу завершился.");
+                        LogTail(wo);
                         DropCandidate(p);
                         continue;
                     }
@@ -2429,8 +2493,9 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                         FinishSelect(gen, s, "Стратегия: " + s.Display + " (проверка пройдена)", false, true);
                         return;
                     }
-                    Log("Стратегия " + s.Display + ": проверка не пройдена (" + passed + " из " + CheckTargets.Length +
-                        (failed.Count > 0 ? "; не открылись: " + string.Join(", ", failed.ToArray()) : "; winws2.exe завершился") + ").");
+                    Log("Стратегия " + s.Display + ": проверка не пройдена (" + passed + " из " + CheckTargets.Length + "): " +
+                        (failed.Count > 0 ? string.Join("; ", failed.ToArray()) : "winws2.exe завершился"));
+                    if (p.HasExited) LogTail(wo);
                     if (passed > bestScore) { bestScore = passed; best = s; }
                     DropCandidate(p);
                 }
@@ -2438,14 +2503,15 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 if (!SelectAlive(gen)) return;
                 if (best != null)
                 {
-                    Process p = LaunchWinws(gen, best);
-                    if (p != null && !p.WaitForExit(1000))
+                    WinwsOut wo = new WinwsOut();
+                    Process p = LaunchWinws(gen, best, wo);
+                    if (p != null && WaitReady(gen, p, wo))
                     {
                         FinishSelect(gen, best, "[!] Ни одна стратегия не прошла проверку. Запущена " + best.Display +
                             " (пройдено " + bestScore + " из " + CheckTargets.Length + " проверок).", true, false);
                         return;
                     }
-                    if (p != null) DropCandidate(p);
+                    if (p != null) { if (SelectAlive(gen)) LogTail(wo); DropCandidate(p); }
                 }
                 FinishSelect(gen, null, "[!] Не удалось запустить ни одну стратегию.", true, false);
             }
@@ -2457,9 +2523,34 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             }
         }
 
+        // Waits (up to ReadyWaitMs) until winws prints "capture is started". Returns false if the process
+        // exited or the selection was cancelled; true if it is ready or the wait timed out.
+        bool WaitReady(int gen, Process p, WinwsOut wo)
+        {
+            DateTime end = DateTime.UtcNow.AddMilliseconds(ReadyWaitMs);
+            while (true)
+            {
+                if (wo.Ready.WaitOne(100)) break;
+                if (!SelectAlive(gen)) return false;
+                if (p.HasExited) return false;
+                if (DateTime.UtcNow >= end)
+                {
+                    Log("winws2.exe не сообщил о готовности за " + (ReadyWaitMs / 1000) + " с, проверка запускается всё равно.");
+                    break;
+                }
+            }
+            return !p.HasExited;
+        }
+
+        // Appends the last output lines of a crashed candidate to the UI log.
+        void LogTail(WinwsOut wo)
+        {
+            try { foreach (string l in wo.Tail()) Log("  winws2: " + l); } catch (Exception) { }
+        }
+
         // Starts winws with the strategy and makes it the current process. Returns null if parsing/starting failed
         // or the selection was cancelled. Never shows UI.
-        Process LaunchWinws(int gen, Strategy s)
+        Process LaunchWinws(int gen, Strategy s, WinwsOut wo)
         {
             string problem, exeName;
             string args = Core.ParseBat(Path.Combine(Core.Root, s.FileName), out problem, out exeName);
@@ -2489,8 +2580,19 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             Process p = new Process();
             p.StartInfo = psi;
             p.EnableRaisingEvents = true;
-            p.OutputDataReceived += delegate(object o, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log(e.Data); };
-            p.ErrorDataReceived += delegate(object o, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) Log(e.Data); };
+            DataReceivedEventHandler onLine = delegate(object o, DataReceivedEventArgs e)
+            {
+                if (string.IsNullOrEmpty(e.Data)) return;
+                wo.Add(e.Data);
+                if (e.Data.IndexOf("capture is started", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    try { wo.Ready.Set(); } catch (Exception) { }
+                }
+                // While selecting, candidate output goes to the log file only.
+                if (selecting) LogFileOnly(e.Data); else Log(e.Data);
+            };
+            p.OutputDataReceived += onLine;
+            p.ErrorDataReceived += onLine;
             p.Exited += OnWinwsExited;
             lock (winwsLock)
             {
@@ -2552,44 +2654,59 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             });
         }
 
-        // Runs all CheckTargets in parallel; returns how many succeeded, 'failed' gets the names of the rest.
+        // Runs all CheckTargets in parallel; returns how many succeeded, 'failed' gets "name — curl N: error" for the rest.
         static int RunChecks(string curl, out List<string> failed)
         {
             int n = CheckTargets.Length;
-            bool[] ok = new bool[n];
+            string[] err = new string[n];
             Thread[] threads = new Thread[n];
             for (int i = 0; i < n; i++)
             {
                 int k = i;
-                threads[i] = new Thread(delegate() { ok[k] = CurlOk(curl, CheckTargets[k][1]); });
+                threads[i] = new Thread(delegate() { err[k] = CurlCheck(curl, CheckTargets[k][1]); });
                 threads[i].IsBackground = true;
                 threads[i].Start();
             }
             foreach (Thread t in threads) t.Join();
             failed = new List<string>();
             int passed = 0;
-            for (int i = 0; i < n; i++) { if (ok[i]) passed++; else failed.Add(CheckTargets[i][0]); }
+            for (int i = 0; i < n; i++) { if (err[i] == null) passed++; else failed.Add(CheckTargets[i][0] + " — " + err[i]); }
             return passed;
         }
 
-        static bool CurlOk(string curl, string args)
+        // Returns null on success, otherwise "curl N: first stderr line".
+        static string CurlCheck(string curl, string args)
         {
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo(curl, CurlBaseArgs + args);
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
-                using (Process p = Process.Start(psi))
+                psi.RedirectStandardError = true;
+                using (Process p = new Process())
                 {
+                    p.StartInfo = psi;
+                    string firstErr = null;
+                    p.ErrorDataReceived += delegate(object o, DataReceivedEventArgs e)
+                    {
+                        if (!string.IsNullOrEmpty(e.Data) && firstErr == null) firstErr = e.Data.Trim();
+                    };
+                    p.Start();
+                    p.BeginErrorReadLine();
                     if (!p.WaitForExit(8000))
                     {
                         try { p.Kill(); } catch (Exception) { }
-                        return false;
+                        return "curl не завершился за 8 с";
                     }
-                    return p.ExitCode == 0;
+                    p.WaitForExit(); // flush the redirected stderr
+                    if (p.ExitCode == 0) return null;
+                    string msg = firstErr ?? "";
+                    Match m = Regex.Match(msg, @"^curl: \(\d+\)\s*"); // "curl: (35) text" -> "text"
+                    if (m.Success) msg = msg.Substring(m.Length);
+                    return "curl " + p.ExitCode + (msg.Length > 0 ? ": " + msg : "");
                 }
             }
-            catch (Exception) { return false; }
+            catch (Exception ex) { return "ошибка запуска curl: " + ex.Message; }
         }
 
         // Stops winws and cancels a running selection. UI thread only.
