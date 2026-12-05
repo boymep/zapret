@@ -2,11 +2,11 @@
 
 Форк [flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) для Windows: обход DPI-блокировок (Discord, YouTube и др.) с удобным треем-приложением **ZapretGUI**.
 
-Под капотом - [bol-van/zapret](https://github.com/bol-van/zapret) (`winws`) и [WinDivert](https://github.com/basil00/WinDivert). Основная работа сделана авторами этих проектов; здесь - упаковка и надстройка над ними.
+Под капотом - [bol-van/zapret2](https://github.com/bol-van/zapret2) (`winws2`) и [WinDivert](https://github.com/basil00/WinDivert). Основная работа сделана авторами этих проектов; здесь - упаковка и надстройка над ними.
 
 ## Что это
 
-Upstream-проект [flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) упаковывает `winws` (из bol-van/zapret) и WinDivert для Windows вместе с набором готовых стратегий (`general*.bat`), списками доменов/IP и `service.bat` для установки в автозапуск. Этот форк сохраняет все эти файлы и работает так же.
+Upstream-проект [flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) упаковывает `winws2` (из bol-van/zapret2) и WinDivert для Windows вместе с набором готовых стратегий (`general*.bat`), списками доменов/IP и `service.bat` для установки в автозапуск. Этот форк сохраняет все эти файлы и работает так же.
 
 ## Что добавляет этот форк
 
@@ -23,8 +23,8 @@ Upstream-проект [flowseal/zapret-discord-youtube](https://github.com/Flows
 
 Разговоры о "вирусах" вокруг zapret возникают регулярно, поэтому - по фактам.
 
-- **Ядро.** Файлы `winws.exe`, `cygwin1.dll`, `WinDivert.dll`, `WinDivert64.sys` проверены: они побайтово совпадают с официальным релизом bol-van/zapret v72.9 (`sha256sum.txt`). Драйвер `WinDivert64.sys` имеет действительную подпись Authenticode (EV) - в таком виде его поставляет и upstream.
-- **Ядро в 2.0.0.** Начиная с 2.0.0 стратегии запускают `bin\winws2.exe` (zapret2) и скрипты из `lua\`. Файл `bin\winws.exe` оставлен только для совместимости со старым обновлятором GUI.
+- **Ядро.** Начиная с версии 2.0.0.1 стратегии запускают `bin\winws2.exe` (zapret2) и скрипты из `lua\`. Файлы ядра взяты без изменений из релиза Flowseal/zapret-discord-youtube 2.0.0. Драйвер `WinDivert64.sys` имеет действительную подпись Authenticode (EV) - в таком виде его поставляет и upstream.
+- **Старое ядро.** Файл `bin\winws.exe` (bol-van/zapret v72.9) больше не запускается. Он оставлен только потому, что обновлятор GUI версий до 2.0.0.1 без него не примет архив обновления.
 - **Скрипты.** `.bat`/`.ps1` просмотрены: они не скачивают и не запускают код из сети, файл `hosts` автоматически не изменяется (только по явному действию пользователя в `service.bat`).
 - **Антивирусы.** WinDivert - драйвер перехвата пакетов; антивирусы часто помечают его как HackTool/RiskWare. Это обычная причина слухов о "вирусе": инструмент универсальный и может использоваться кем угодно. При необходимости добавьте папку в исключения.
 - **Скачивайте только из [Releases](https://github.com/boymep/zapret/releases)** и сверяйте хэш:
@@ -83,6 +83,6 @@ ZapretGUI проверяет новые версии в [Releases](https://githu
 
 Проект распространяется на условиях лицензии MIT, см. [LICENSE.txt](./LICENSE.txt) (Copyright (c) 2024-2026 Flowseal).
 
-- [bol-van/zapret](https://github.com/bol-van/zapret) - ядро `winws` (MIT).
+- [bol-van/zapret2](https://github.com/bol-van/zapret2) - ядро `winws2` (MIT).
 - [basil00/WinDivert](https://github.com/basil00/WinDivert) - драйвер перехвата пакетов (LGPLv3 / GPLv2).
 - [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) - исходный проект, стратегии и списки (MIT).

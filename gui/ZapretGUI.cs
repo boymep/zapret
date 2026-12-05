@@ -37,6 +37,7 @@ namespace ZapretGUI
         public static string Root;
         public static string BinDir { get { return Path.Combine(Root, "bin") + "\\"; } }
         public static string ListsDir { get { return Path.Combine(Root, "lists") + "\\"; } }
+        public static string LuaDir { get { return Path.Combine(Root, "lua") + "\\"; } }
 
         public static string DisplayName(string fileName)
         {
@@ -79,26 +80,38 @@ namespace ZapretGUI
             return list;
         }
 
-        // Returns the resolved winws arguments for a bat file, or null if not found.
+        // Returns the resolved winws2/winws arguments for a bat file, or null if not found.
         public static string ParseBat(string batPath, out string problem)
         {
+            string exeName;
+            return ParseBat(batPath, out problem, out exeName);
+        }
+
+        // exeName: "winws2.exe" (zapret 2.x) or "winws.exe" (old trees), as written in the bat.
+        public static string ParseBat(string batPath, out string problem, out string exeName)
+        {
             problem = null;
+            exeName = null;
             string[] lines = File.ReadAllLines(batPath, Encoding.UTF8);
             int idx = -1;
-            for (int i = 0; i < lines.Length; i++)
+            string marker = null;
+            for (int i = 0; i < lines.Length && idx < 0; i++)
             {
-                if (lines[i].IndexOf("winws.exe\"", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    lines[i].TrimStart().StartsWith("start", StringComparison.OrdinalIgnoreCase)) { idx = i; break; }
+                if (!lines[i].TrimStart().StartsWith("start", StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (string m0 in new string[] { "winws2.exe\"", "winws.exe\"" })
+                    if (lines[i].IndexOf(m0, StringComparison.OrdinalIgnoreCase) >= 0) { idx = i; marker = m0; break; }
             }
             if (idx < 0)
             {
-                problem = "В файле нет строки запуска winws.exe";
+                problem = "В файле нет строки запуска winws2.exe";
                 return null;
             }
+            exeName = marker.Substring(0, marker.Length - 1);
             StringBuilder sb = new StringBuilder();
             for (int i = idx; i < lines.Length; i++)
             {
                 string l = lines[i].Trim();
+                if (l.Length == 0 && i > idx) continue; // blank lines between ^-continued lines
                 bool cont = l.EndsWith("^");
                 if (cont) l = l.Substring(0, l.Length - 1).TrimEnd();
                 if (sb.Length > 0) sb.Append(' ');
@@ -106,22 +119,70 @@ namespace ZapretGUI
                 if (!cont) break;
             }
             string full = sb.ToString();
-            int p = full.IndexOf("winws.exe\"", StringComparison.OrdinalIgnoreCase);
-            string args = full.Substring(p + "winws.exe\"".Length).Trim();
+            int p = full.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            string args = full.Substring(p + marker.Length).Trim();
 
             string name = Path.GetFileNameWithoutExtension(batPath);
+            string ytOpt, ytProf;
+            YoutubeWs(out ytOpt, out ytProf);
+            args = ReplaceCI(args, "%YoutubeWSOptions%", ytOpt);
+            args = ReplaceCI(args, "%YoutubeWSProfile%", ytProf);
             args = ReplaceCI(args, "%BIN%", BinDir);
             args = ReplaceCI(args, "%LISTS%", ListsDir);
+            args = ReplaceCI(args, "%LUA%", LuaDir);
             // Игровой фильтр удалён: переменные из .bat подставляются значением «выключено».
             args = ReplaceCI(args, "%GameFilterTCP%", "12");
             args = ReplaceCI(args, "%GameFilterUDP%", "12");
             args = ReplaceCI(args, "%GameFilter%", "12");
             args = ReplaceCI(args, "%~dp0", Root.TrimEnd('\\') + "\\");
             args = ReplaceCI(args, "%~n0", name);
+            args = Regex.Replace(args, @"\s{2,}", " ").Trim();
 
             Match m = Regex.Match(args, @"%[^%\s""]+%");
             if (m.Success) problem = "Неизвестная переменная: " + m.Value;
             return args;
+        }
+
+        // YouTube WS (service.bat :youtube_ws_status). Mode from utils\youtube_ws.enabled ("mode=<name>"),
+        // ws-disorder when the file is missing. Unknown mode or "disabled" gives empty strings.
+        public static string YoutubeWsMode()
+        {
+            string mode = "ws-disorder";
+            string f = Path.Combine(Root, "utils\\youtube_ws.enabled");
+            try
+            {
+                if (File.Exists(f))
+                {
+                    mode = "disabled";
+                    foreach (string line in File.ReadAllLines(f))
+                    {
+                        Match m = Regex.Match(line.Trim(), @"^mode=([a-zA-Z][a-zA-Z0-9-]*)$");
+                        if (m.Success) mode = m.Groups[1].Value.ToLowerInvariant();
+                    }
+                }
+            }
+            catch (Exception) { }
+            if (mode != "ws-fake" && mode != "ws-disorder" && mode != "ws-disorder2") mode = "disabled";
+            return mode;
+        }
+
+        public static void YoutubeWs(out string options, out string profile)
+        {
+            options = "";
+            profile = "";
+            string mode = YoutubeWsMode();
+            if (mode == "disabled") return;
+            string actions, extra = "";
+            if (mode == "ws-fake")
+            {
+                actions = "--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero";
+                extra = "--blob=gz:0x00000000";
+            }
+            else if (mode == "ws-disorder2") actions = "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero";
+            else actions = "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero";
+            options = "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"..\\lua\\wssize-compensate.lua\" --lua-init=@\"..\\lua\\wssize-retry.lua\"";
+            if (extra.Length > 0) options += " " + extra;
+            profile = "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello " + actions + " --new";
         }
 
         static string ReplaceCI(string s, string what, string with)
@@ -200,19 +261,28 @@ namespace ZapretGUI
 
         // ---------- static helpers shared by the UI and --cleanup (no MainForm needed) ----------
 
-        // Kills every winws.exe. Returns false if any could not be killed.
+        public static readonly string[] CoreNames = { "winws2", "winws" };
+
+        public static Process[] FindWinws()
+        {
+            List<Process> all = new List<Process>();
+            foreach (string n in CoreNames) all.AddRange(Process.GetProcessesByName(n));
+            return all.ToArray();
+        }
+
+        // Kills every winws2.exe / winws.exe. Returns false if any could not be killed.
         public static bool KillWinws(Action<string> log)
         {
             bool ok = true;
-            foreach (Process p in Process.GetProcessesByName("winws"))
+            foreach (Process p in FindWinws())
             {
                 try
                 {
-                    log("Найден winws.exe (PID " + p.Id + "), завершаю.");
+                    log("Найден " + p.ProcessName + ".exe (PID " + p.Id + "), завершаю.");
                     p.Kill();
                     p.WaitForExit(3000);
                 }
-                catch (Exception ex) { ok = false; log("Не удалось завершить winws.exe: " + ex.Message); }
+                catch (Exception ex) { ok = false; log("Не удалось завершить " + p.ProcessName + ".exe: " + ex.Message); }
                 finally { p.Dispose(); }
             }
             return ok;
@@ -1167,8 +1237,8 @@ namespace ZapretGUI
                 string[] subs = Directory.GetDirectories(dir);
                 if (subs.Length == 1 && File.Exists(Path.Combine(subs[0], "ZapretGUI.exe"))) root = subs[0];
             }
-            if (!File.Exists(Path.Combine(root, "ZapretGUI.exe")) || !File.Exists(Path.Combine(root, "bin\\winws.exe")))
-                throw new Exception("В архиве нет ZapretGUI.exe или bin\\winws.exe");
+            if (!File.Exists(Path.Combine(root, "ZapretGUI.exe")) || !(File.Exists(Path.Combine(root, "bin\\winws2.exe")) || File.Exists(Path.Combine(root, "bin\\winws.exe"))))
+                throw new Exception("В архиве нет ZapretGUI.exe или bin\\winws2.exe");
             return root;
         }
 
@@ -2285,11 +2355,10 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 MessageBox.Show(this, "Нет стратегий (general*.bat).", "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            string exe = Path.Combine(Core.BinDir, "winws.exe");
-            if (!File.Exists(exe))
+            if (!File.Exists(Path.Combine(Core.BinDir, "winws2.exe")) && !File.Exists(Path.Combine(Core.BinDir, "winws.exe")))
             {
-                Log("Файл не найден: " + exe);
-                MessageBox.Show(this, "Файл bin\\winws.exe не найден.\nЗапускайте программу из папки zapret.", "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Log("Файл не найден: " + Path.Combine(Core.BinDir, "winws2.exe"));
+                MessageBox.Show(this, "Файл bin\\winws2.exe не найден.\nЗапускайте программу из папки zapret.", "Zapret GUI", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
             List<Strategy> order = new List<Strategy>();
@@ -2307,7 +2376,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             selectText = "Подбор стратегии…";
             Log("Подбор стратегии: сначала " + order[0].Display + ".");
             UpdateUi();
-            ThreadPool.QueueUserWorkItem(delegate { SelectWorker(gen, order, exe); });
+            ThreadPool.QueueUserWorkItem(delegate { SelectWorker(gen, order); });
         }
 
         bool SelectAlive(int gen)
@@ -2316,7 +2385,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
         }
 
         // Worker thread. Touches winws only under winwsLock and only while its generation is current.
-        void SelectWorker(int gen, List<Strategy> order, string exe)
+        void SelectWorker(int gen, List<Strategy> order)
         {
             try
             {
@@ -2339,11 +2408,11 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                     string text = "Подбор стратегии… (" + (i + 1) + "/" + order.Count + ": " + s.Display + ")";
                     UiPost(delegate { if (selecting && gen == selectGen) { selectText = text; UpdateUi(); } });
 
-                    Process p = LaunchWinws(gen, s, exe);
+                    Process p = LaunchWinws(gen, s);
                     if (p == null) continue;
                     if (p.WaitForExit(1000))
                     {
-                        Log("Стратегия " + s.Display + ": winws.exe сразу завершился.");
+                        Log("Стратегия " + s.Display + ": winws2.exe сразу завершился.");
                         DropCandidate(p);
                         continue;
                     }
@@ -2361,7 +2430,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                         return;
                     }
                     Log("Стратегия " + s.Display + ": проверка не пройдена (" + passed + " из " + CheckTargets.Length +
-                        (failed.Count > 0 ? "; не открылись: " + string.Join(", ", failed.ToArray()) : "; winws.exe завершился") + ").");
+                        (failed.Count > 0 ? "; не открылись: " + string.Join(", ", failed.ToArray()) : "; winws2.exe завершился") + ").");
                     if (passed > bestScore) { bestScore = passed; best = s; }
                     DropCandidate(p);
                 }
@@ -2369,7 +2438,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 if (!SelectAlive(gen)) return;
                 if (best != null)
                 {
-                    Process p = LaunchWinws(gen, best, exe);
+                    Process p = LaunchWinws(gen, best);
                     if (p != null && !p.WaitForExit(1000))
                     {
                         FinishSelect(gen, best, "[!] Ни одна стратегия не прошла проверку. Запущена " + best.Display +
@@ -2390,14 +2459,25 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
 
         // Starts winws with the strategy and makes it the current process. Returns null if parsing/starting failed
         // or the selection was cancelled. Never shows UI.
-        Process LaunchWinws(int gen, Strategy s, string exe)
+        Process LaunchWinws(int gen, Strategy s)
         {
-            string problem;
-            string args = Core.ParseBat(Path.Combine(Core.Root, s.FileName), out problem);
+            string problem, exeName;
+            string args = Core.ParseBat(Path.Combine(Core.Root, s.FileName), out problem, out exeName);
             if (args == null || problem != null)
             {
                 Log("Ошибка разбора " + s.FileName + ": " + problem);
-                if (args == null) return null;
+                return null;
+            }
+            string exe = Path.Combine(Core.BinDir, exeName);
+            if (!File.Exists(exe))
+            {
+                Log("Не найден файл " + exe + ". Обновите zapret до версии 2.x целиком.");
+                return null;
+            }
+            if (exeName.Equals("winws2.exe", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(Core.LuaDir))
+            {
+                Log("Не найдена папка lua (" + Core.LuaDir + "). Обновите zapret до версии 2.x целиком.");
+                return null;
             }
             ProcessStartInfo psi = new ProcessStartInfo(exe, args);
             psi.WorkingDirectory = Core.BinDir;
@@ -2464,8 +2544,8 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 {
                     // winws died after the check, while the watchdog was muted by 'selecting'
                     lock (winwsLock) { winws = null; }
-                    Log("winws.exe завершился.");
-                    Balloon("winws.exe завершился, обход выключен.");
+                    Log("winws2.exe завершился.");
+                    Balloon("winws2.exe завершился, обход выключен.");
                 }
                 SaveState();
                 UpdateUi();
@@ -2563,10 +2643,10 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                         if (p != winws || selecting) return;
                         winws = null;
                     }
-                    Log("winws.exe завершился (код " + code + ")");
+                    Log("winws2.exe завершился (код " + code + ")");
                     SaveState();
                     UpdateUi();
-                    tray.ShowBalloonTip(5000, "Zapret GUI", "winws.exe завершился (код " + code + ")", ToolTipIcon.Warning);
+                    tray.ShowBalloonTip(5000, "Zapret GUI", "winws2.exe завершился (код " + code + ")", ToolTipIcon.Warning);
                 }));
             }
             catch (Exception) { }
@@ -3177,7 +3257,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
 
         static bool WinwsRunning()
         {
-            Process[] p = Process.GetProcessesByName("winws");
+            Process[] p = Core.FindWinws();
             bool r = p.Length > 0;
             foreach (Process x in p) x.Dispose();
             return r;
@@ -3213,7 +3293,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 try { ts = Core.TimestampsEnabled(); } catch (Exception) { }
                 string sb = "Служба zapret: " + StateRu(zapret) + "\n" +
                     "Служба WinDivert: " + StateRu(divert) + "\n" +
-                    "Процесс winws.exe: " + (winws ? "запущен" : "не запущен") + "\n" +
+                    "Процесс winws2.exe: " + (winws ? "запущен" : "не запущен") + "\n" +
                     "TCP timestamps: " + (ts ? "включены" : "выключены") + "\n" +
                     "Base Filtering Engine (BFE): " + StateRu(bfe) + "\n" + SecureDns.StatusText();
                 string mode = IpsetMode();
@@ -3240,14 +3320,14 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
                 "Кнопка удаляет ранее установленные службы.");
             Btn(Row(s), "Удалить службы", delegate
             {
-                if (!Confirm("Будут удалены службы zapret и WinDivert и завершён winws.exe. Продолжить?")) return;
+                if (!Confirm("Будут удалены службы zapret и WinDivert и завершён winws2.exe. Продолжить?")) return;
                 main.StopBypass();
                 RunAsync("Удаление служб", delegate
                 {
                     string st = ServiceState("zapret");
                     if (st == null) Out("[OK] Служба zapret не установлена.");
                     else Out(DeleteService("zapret") ? "[OK] Служба zapret удалена." : "[X] Не удалось удалить службу zapret.");
-                    if (WinwsRunning()) { KillByName("winws"); Out("[OK] Процесс winws.exe завершён."); }
+                    if (WinwsRunning()) { KillByName("winws2"); KillByName("winws"); Out("[OK] Процесс winws2.exe завершён."); }
                     if (ServiceState("WinDivert") != null)
                     {
                         DeleteService("WinDivert");
@@ -3644,7 +3724,7 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             string wd = ServiceState("WinDivert");
             if (!WinwsRunning() && (wd == "RUNNING" || wd == "STOP_PENDING"))
             {
-                Out("[!] WinDivert: служба активна при остановленном winws.exe. Удалите службу.");
+                Out("[!] WinDivert: служба активна при остановленном winws2.exe. Удалите службу.");
                 fixes.Add(new Fix("Будет удалена служба WinDivert (при необходимости и GoodbyeDPI). Продолжить?", delegate
                 {
                     DeleteService("WinDivert");
@@ -3993,11 +4073,34 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
 
     static class Program
     {
+        // Hidden self-check: parses every general*.bat in Core.Root (--root <dir> overrides it) and writes
+        // the result to parse-check.txt next to the exe (a WinExe has no console).
+        static int ParseCheck()
+        {
+            StringBuilder o = new StringBuilder();
+            int fails = 0;
+            foreach (Strategy s in Core.LoadStrategies())
+            {
+                string problem, exeName = null;
+                string args = null;
+                try { args = Core.ParseBat(Path.Combine(Core.Root, s.FileName), out problem, out exeName); }
+                catch (Exception ex) { problem = ex.Message; }
+                if (args == null || problem != null) { fails++; o.AppendLine("FAIL " + s.FileName + ": " + problem); }
+                else o.AppendLine("OK " + s.FileName + " " + args.Split(' ').Length + " " + exeName + (args.IndexOf('%') < 0 ? "" : " LEFTOVER-PCT"));
+            }
+            File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "parse-check.txt"), o.ToString(), new UTF8Encoding(false));
+            return fails;
+        }
+
         [STAThread]
         static int Main(string[] argv)
         {
             Core.Root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
 
+            for (int i = 0; i + 1 < argv.Length; i++)
+                if (argv[i] == "--root") Core.Root = argv[i + 1].TrimEnd('\\');
+            foreach (string a in argv)
+                if (a == "--parse-check") return ParseCheck();
             foreach (string a in argv)
                 if (a == "--cleanup") return CleanupMode.Run();
             for (int i = 0; i + 1 < argv.Length; i++)
