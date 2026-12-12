@@ -1611,6 +1611,9 @@ namespace ZapretGUI
         bool secureDnsBusy;
         ToolStripMenuItem trayDnsItem;
         CheckBox tgCheck;
+        Label tgHint;
+        Color tgHintColor;
+        const string TgHintNormal = "Telegram Desktop и Web через встроенный прокси и Cloudflare.";
         ToolStripMenuItem trayTgItem;
         readonly object tgProxyLock = new object();
         TgProxy tgProxy;            // built-in Telegram proxy while it runs
@@ -1879,6 +1882,7 @@ namespace ZapretGUI
             tgWant = on;
             if (tgCheck.Checked != on) tgCheck.Checked = on;
             trayTgItem.Checked = on;
+            UpdateTgHint();
             SaveState();
             string secret = TgSecret;
             ThreadPool.QueueUserWorkItem(delegate
@@ -1934,6 +1938,9 @@ namespace ZapretGUI
                     return;
                 }
                 Log("Telegram Web: прокси для браузера запущен на " + Core.TgProxyHost + ":" + port + ".");
+                Thread watch = new Thread(delegate() { TgWebPacWatch(p, port); });
+                watch.IsBackground = true;
+                watch.Start();
                 string r = Core.TgWebPacEnable(Core.TgWebPacUrl(port));
                 if (r == "foreign")
                 {
@@ -1945,6 +1952,31 @@ namespace ZapretGUI
                 Log(r == "set" ? "Telegram Web: в Windows включена автонастройка прокси (только для telegram.org, t.me)." : "Telegram Web: автонастройка прокси Windows уже была наша.");
             }
             catch (Exception ex) { Log("Telegram Web: " + ex.Message); }
+        }
+
+        // Other programs (VPN clients) may clear the Windows proxy settings while we run, so our PAC is put back.
+        // A foreign proxy/PAC is still never touched. Ends when this proxy instance is stopped.
+        void TgWebPacWatch(TgProxy p, int port)
+        {
+            DateTime lastLog = DateTime.MinValue;
+            while (true)
+            {
+                Thread.Sleep(5000);
+                lock (tgProxyLock)
+                {
+                    if (exiting || tgProxy != p) return;
+                    try
+                    {
+                        if (Core.TgWebPacEnable(Core.TgWebPacUrl(port)) != "set") continue;
+                        Dictionary<string, string> ini = Core.LoadIni();
+                        if (!ini.ContainsKey("tgWebPac")) { ini["tgWebPac"] = "1"; Core.SaveIni(ini); }
+                    }
+                    catch (Exception) { continue; }
+                }
+                if ((DateTime.UtcNow - lastLog).TotalMinutes < 10) continue;
+                lastLog = DateTime.UtcNow;
+                Log("Telegram Web: другая программа убрала автонастройку прокси Windows, вернул её.");
+            }
         }
 
         // Removes our PAC from Windows settings (a foreign one is never touched).
@@ -2284,7 +2316,9 @@ ur.Margin = new Padding(0);            TableLayoutPanel top = NewStack();       
             tgRow.Controls.Add(tgCheck);
             tgRow.Controls.Add(tgLink);
             CardRow(tgCard, tgRow);
-            CardRow(tgCard, Hint("Telegram Desktop через встроенный прокси и Cloudflare.", CheckIndent));
+            tgHint = Hint(TgHintNormal, CheckIndent);
+            tgHintColor = tgHint.ForeColor;
+            CardRow(tgCard, tgHint);
 
             // 4. log (stays visible), then the toggle button and the centered status line
             Panel head = new Panel();
@@ -2663,6 +2697,15 @@ SectionHeader(t, "Обновления", SectionGap - Gap);            CheckCard
             tray.Text = tip;
             trayToggleItem.Text = sel ? "Отменить подбор стратегии" : (on ? "Выключить обход" : "Включить обход");
             toggleButton.Enabled = true;
+            UpdateTgHint();
+        }
+
+        // The ISP often blocks the Cloudflare Worker too, so without the bypass the Telegram proxy may have no connection.
+        void UpdateTgHint()
+        {
+            bool warn = tgWant && !IsActive;
+            tgHint.Text = warn ? "Включите обход: без него Telegram может не работать." : TgHintNormal;
+            tgHint.ForeColor = warn ? Color.FromArgb(185, 120, 0) : tgHintColor;
         }
 
         Strategy FindStrategy(string fileName)
